@@ -4,6 +4,9 @@ const Io = std.Io;
 const net = std.Io.net;
 const http = std.http;
 
+const health = @import("health.zig");
+const format = @import("format.zig");
+
 const index_html = @embedFile("index.html");
 const style_css = @embedFile("style.css");
 const datastar_js = @embedFile("datastar.js");
@@ -11,12 +14,31 @@ const datastar_js = @embedFile("datastar.js");
 const Service = struct {
     name: []const u8,
     url: []const u8,
+    check: ?[]const u8 = null,
 };
 
 const Config = struct {
     listen: []const u8,
     mounts: []const []const u8,
     services: []const Service,
+    thresholds: health.Config = .{},
+};
+
+const ServiceReachability = enum { checking, up, down };
+
+const ProbeJob = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    done: Io.Event = .unset,
+    refs: std.atomic.Value(u32) = .init(2),
+    state: ServiceReachability = .down,
+    url: []const u8,
+
+    fn release(job: *ProbeJob) void {
+        if (job.refs.fetchSub(1, .acq_rel) != 1) return;
+        job.allocator.free(job.url);
+        job.allocator.destroy(job);
+    }
 };
 
 const DiskUsage = struct { total: u64, free: u64 };
@@ -51,8 +73,13 @@ pub fn main(init: std.process.Init) !void {
             std.log.err("accept failed: {t}", .{err});
             continue;
         };
-        serveConnection(io, gpa, &cfg, stream) catch |err|
-            std.log.err("connection error: {t}", .{err});
+        const thread = std.Thread.spawn(.{}, serveConnectionThread, .{ io, gpa, &cfg, stream }) catch |err| {
+            var s = stream;
+            s.close(io);
+            std.log.err("thread spawn failed: {t}", .{err});
+            continue;
+        };
+        thread.detach();
     }
 }
 
@@ -62,6 +89,11 @@ fn parseConfigArg(args: []const [:0]const u8) ?[]const u8 {
         if (std.mem.eql(u8, args[i], "--config") and i + 1 < args.len) return args[i + 1];
     }
     return null;
+}
+
+fn serveConnectionThread(io: Io, gpa: std.mem.Allocator, cfg: *const Config, stream: net.Stream) void {
+    serveConnection(io, gpa, cfg, stream) catch |err|
+        std.log.err("connection error: {t}", .{err});
 }
 
 fn serveConnection(io: Io, gpa: std.mem.Allocator, cfg: *const Config, stream: net.Stream) !void {
@@ -81,20 +113,26 @@ fn serveConnection(io: Io, gpa: std.mem.Allocator, cfg: *const Config, stream: n
     var conn: http.Server = .init(&stream_reader.interface, &stream_writer.interface);
 
     var request = conn.receiveHead() catch return;
-    try route(&request, arena, io, cfg);
+    try route(&request, arena, io, gpa, cfg);
 }
 
-fn route(req: *http.Server.Request, arena: std.mem.Allocator, io: Io, cfg: *const Config) !void {
-    const target = req.head.target;
-    if (std.mem.eql(u8, target, "/")) return servePage(req, arena, io, cfg);
-    if (std.mem.eql(u8, target, "/poll")) return servePoll(req, arena, io, cfg);
-    if (std.mem.eql(u8, target, "/style.css")) return serveAsset(req, style_css, "text/css; charset=utf-8");
-    if (std.mem.eql(u8, target, "/datastar.js")) return serveAsset(req, datastar_js, "application/javascript; charset=utf-8");
+fn route(req: *http.Server.Request, arena: std.mem.Allocator, io: Io, gpa: std.mem.Allocator, cfg: *const Config) !void {
+    const path = requestPath(req.head.target);
+    if (std.mem.eql(u8, path, "/")) return servePage(req, arena, io, cfg);
+    if (std.mem.eql(u8, path, "/poll")) return servePoll(req, arena, io, cfg);
+    if (std.mem.eql(u8, path, "/poll/services")) return servePollServices(req, arena, io, gpa, cfg);
+    if (std.mem.eql(u8, path, "/style.css")) return serveAsset(req, style_css, "text/css; charset=utf-8");
+    if (std.mem.eql(u8, path, "/datastar.js")) return serveAsset(req, datastar_js, "application/javascript; charset=utf-8");
     try req.respond("not found\n", .{
         .status = .not_found,
         .keep_alive = false,
         .extra_headers = &.{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }},
     });
+}
+
+fn requestPath(target: []const u8) []const u8 {
+    const query = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
+    return target[0..query];
 }
 
 const asset_cache: http.Header = .{ .name = "cache-control", .value = "public, max-age=31536000, immutable" };
@@ -121,7 +159,28 @@ fn servePoll(req: *http.Server.Request, arena: std.mem.Allocator, io: Io, cfg: *
     defer aw.deinit();
     const w = &aw.writer;
     try w.writeAll("event: datastar-patch-elements\ndata: elements ");
-    try renderMetrics(w, io, cfg.mounts);
+    try renderMetrics(w, io, cfg);
+    try w.writeAll("\n\n");
+    try req.respond(aw.written(), .{
+        .keep_alive = false,
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "text/event-stream" },
+            .{ .name = "cache-control", .value = "no-store" },
+        },
+    });
+}
+
+fn servePollServices(req: *http.Server.Request, arena: std.mem.Allocator, io: Io, gpa: std.mem.Allocator, cfg: *const Config) !void {
+    const states = try arena.alloc(ServiceReachability, cfg.services.len);
+    for (cfg.services, 0..) |svc, i| {
+        states[i] = probeService(gpa, io, svc);
+    }
+
+    var aw: Io.Writer.Allocating = .init(arena);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("event: datastar-patch-elements\ndata: elements ");
+    try renderServices(w, cfg.services, states);
     try w.writeAll("\n\n");
     try req.respond(aw.written(), .{
         .keep_alive = false,
@@ -137,7 +196,7 @@ fn renderPage(w: *Io.Writer, io: Io, cfg: *const Config) !void {
     const hostname = readHostname(io, &hostname_buf) catch "unknown";
 
     var uptime_buf: [64]u8 = undefined;
-    const uptime_text = formatUptime(&uptime_buf, readUptime(io) catch 0);
+    const uptime_text = format.uptime(&uptime_buf, readUptime(io) catch 0);
 
     var i: usize = 0;
     while (i < index_html.len) {
@@ -145,7 +204,7 @@ fn renderPage(w: *Io.Writer, io: Io, cfg: *const Config) !void {
 
         if (startsWith(rest, "<h1>heimdash</h1>")) |n| {
             try w.writeAll("<h1>");
-            try writeEscaped(w, hostname);
+            try format.escape(w, hostname);
             try w.writeAll("</h1>");
             i += n;
             continue;
@@ -153,7 +212,7 @@ fn renderPage(w: *Io.Writer, io: Io, cfg: *const Config) !void {
 
         if (startsWith(rest, "<span id=\"uptime\"></span>")) |n| {
             try w.writeAll("<span id=\"uptime\">");
-            try writeEscaped(w, uptime_text);
+            try format.escape(w, uptime_text);
             try w.writeAll("</span>");
             i += n;
             continue;
@@ -162,13 +221,13 @@ fn renderPage(w: *Io.Writer, io: Io, cfg: *const Config) !void {
         if (startsWith(rest, "<section id=\"metrics\">")) |_| {
             const end_tag = "</section>";
             const end = std.mem.indexOfPos(u8, index_html, i, end_tag) orelse return error.InvalidIndexHtml;
-            try renderMetrics(w, io, cfg.mounts);
+            try renderMetrics(w, io, cfg);
             i = end + end_tag.len;
             continue;
         }
 
         if (startsWith(rest, "<ul id=\"services\"></ul>")) |n| {
-            try renderServices(w, cfg.services);
+            try renderServices(w, cfg.services, null);
             i += n;
             continue;
         }
@@ -184,63 +243,135 @@ fn startsWith(haystack: []const u8, needle: []const u8) ?usize {
     return needle.len;
 }
 
-fn renderServices(w: *Io.Writer, services: []const Service) !void {
+fn renderServices(w: *Io.Writer, services: []const Service, states: ?[]const ServiceReachability) !void {
     try w.writeAll("<ul id=\"services\">");
-    for (services) |svc| {
-        try w.writeAll("<li><a href=\"");
-        try writeEscaped(w, svc.url);
-        try w.writeAll("\">");
-        try writeEscaped(w, svc.name);
-        try w.writeAll("</a></li>");
+    for (services, 0..) |svc, i| {
+        const state = if (states) |items| items[i] else .checking;
+        try w.writeAll("<li class=\"");
+        try w.writeAll(serviceReachabilityClass(state));
+        try w.writeAll("\"><a href=\"");
+        try format.escape(w, svc.url);
+        try w.writeAll("\"><span class=\"service-name\">");
+        try format.escape(w, svc.name);
+        try w.writeAll("</span><span class=\"service-state\">");
+        try w.writeAll(@tagName(state));
+        try w.writeAll("</span></a></li>");
     }
     try w.writeAll("</ul>");
 }
 
-fn renderMetrics(w: *Io.Writer, io: Io, mounts: []const []const u8) !void {
+fn serviceReachabilityClass(state: ServiceReachability) []const u8 {
+    return switch (state) {
+        .checking => "is-checking",
+        .up => "is-up",
+        .down => "is-down",
+    };
+}
+
+fn probeService(gpa: std.mem.Allocator, io: Io, svc: Service) ServiceReachability {
+    const target = svc.check orelse svc.url;
+    const job = gpa.create(ProbeJob) catch return .down;
+    const url = gpa.dupe(u8, target) catch {
+        gpa.destroy(job);
+        return .down;
+    };
+    job.* = .{ .allocator = gpa, .io = io, .url = url };
+
+    const thread = std.Thread.spawn(.{}, runProbeJob, .{job}) catch {
+        job.release();
+        job.release();
+        return .down;
+    };
+    thread.detach();
+
+    const finished = if (job.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } })) true else |_| false;
+    const state = if (finished) job.state else .down;
+    job.release();
+    return state;
+}
+
+fn runProbeJob(job: *ProbeJob) void {
+    job.state = probeUrl(job.allocator, job.io, job.url);
+    job.done.set(job.io);
+    job.release();
+}
+
+fn probeUrl(gpa: std.mem.Allocator, io: Io, url: []const u8) ServiceReachability {
+    var client: http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+
+    const result = client.fetch(.{
+        .location = .{ .url = url },
+        .method = .GET,
+        .redirect_behavior = .unhandled,
+        .keep_alive = false,
+    }) catch return .down;
+
+    return if (isReachableStatus(result.status)) .up else .down;
+}
+
+fn isReachableStatus(status: http.Status) bool {
+    return switch (status) {
+        .unauthorized, .forbidden, .not_found => true,
+        else => switch (status.class()) {
+            .success, .redirect => true,
+            else => false,
+        },
+    };
+}
+
+fn renderMetrics(w: *Io.Writer, io: Io, cfg: *const Config) !void {
+    const t = cfg.thresholds;
     try w.writeAll("<section id=\"metrics\"><h2>System</h2><ul id=\"system\">");
 
-    const load = readLoadAvg(io) catch 0;
+    const load_opt: ?f64 = readLoadAvg(io) catch null;
     const ncpu = std.Thread.getCpuCount() catch 1;
-    const cpu_pct: u64 = @min(100, @as(u64, @intFromFloat(load / @as(f64, @floatFromInt(ncpu)) * 100.0)));
     var cbuf: [32]u8 = undefined;
-    try renderBarRow(w, "CPU", cpu_pct, std.fmt.bufPrint(&cbuf, "load {d:.2}", .{load}) catch "?");
+    const cpu_pct: ?u64 = if (load_opt) |load|
+        @min(100, @as(u64, @intFromFloat(load / @as(f64, @floatFromInt(ncpu)) * 100.0)))
+    else
+        null;
+    const cpu_detail = if (load_opt) |load|
+        std.fmt.bufPrint(&cbuf, "load {d:.2}", .{load}) catch "?"
+    else
+        "load --";
+    try renderBarRow(w, "CPU", cpu_pct, cpu_detail, health.classify(cpu_pct, t.cpu));
 
     const mem = readMemInfo(io) catch MemInfo{ .total = 0, .available = 0 };
     const mem_used = if (mem.total > mem.available) mem.total - mem.available else 0;
-    const mem_pct: u64 = if (mem.total == 0) 0 else @min(100, mem_used * 100 / mem.total);
+    const mem_pct: ?u64 = if (mem.total == 0) null else @min(100, mem_used * 100 / mem.total);
     var mfb: [32]u8 = undefined;
     var mdb: [48]u8 = undefined;
-    try renderBarRow(w, "Memory", mem_pct, std.fmt.bufPrint(&mdb, "{s} free", .{formatBytes(&mfb, mem.available)}) catch "?");
+    const mem_detail = if (mem.total == 0)
+        "-- free"
+    else
+        std.fmt.bufPrint(&mdb, "{s} free", .{format.bytes(&mfb, mem.available)}) catch "?";
+    try renderBarRow(w, "Memory", mem_pct, mem_detail, health.classify(mem_pct, t.memory));
 
     try w.writeAll("</ul><h2>Disks</h2><ul id=\"disks\">");
-    for (mounts) |mnt| {
+    for (cfg.mounts) |mnt| {
         const fs = readDiskFree(mnt) catch DiskUsage{ .total = 0, .free = 0 };
         const used = if (fs.total > fs.free) fs.total - fs.free else 0;
-        const pct: u64 = if (fs.total == 0) 0 else @min(100, used * 100 / fs.total);
+        const pct: ?u64 = if (fs.total == 0) null else @min(100, used * 100 / fs.total);
         var fbuf: [32]u8 = undefined;
         var dbuf: [48]u8 = undefined;
-        try renderBarRow(w, mnt, pct, std.fmt.bufPrint(&dbuf, "{s} free", .{formatBytes(&fbuf, fs.free)}) catch "?");
+        const detail = if (fs.total == 0)
+            "-- free"
+        else
+            std.fmt.bufPrint(&dbuf, "{s} free", .{format.bytes(&fbuf, fs.free)}) catch "?";
+        try renderBarRow(w, mnt, pct, detail, health.classify(pct, health.diskThresholdFor(t, mnt)));
     }
     try w.writeAll("</ul></section>");
 }
 
-fn renderBarRow(w: *Io.Writer, label: []const u8, pct: u64, detail: []const u8) !void {
-    try w.writeAll("<li><span class=\"label\">");
-    try writeEscaped(w, label);
-    try w.print("</span><span class=\"bar\"><span style=\"width:{d}%\"></span></span><span class=\"free\">", .{pct});
-    try writeEscaped(w, detail);
+fn renderBarRow(w: *Io.Writer, label: []const u8, pct: ?u64, detail: []const u8, state: health.State) !void {
+    try w.writeAll("<li class=\"");
+    try w.writeAll(health.cssClass(state));
+    try w.writeAll("\"><span class=\"label\">");
+    try format.escape(w, label);
+    try w.print("</span><span class=\"bar\"><span style=\"width:{d}%\"></span></span><span class=\"free\">", .{pct orelse 0});
+    try format.escape(w, detail);
     try w.writeAll("</span></li>");
-}
-
-fn writeEscaped(w: *Io.Writer, s: []const u8) !void {
-    for (s) |c| switch (c) {
-        '&' => try w.writeAll("&amp;"),
-        '<' => try w.writeAll("&lt;"),
-        '>' => try w.writeAll("&gt;"),
-        '"' => try w.writeAll("&quot;"),
-        '\'' => try w.writeAll("&#39;"),
-        else => try w.writeByte(c),
-    };
 }
 
 fn readHostname(io: Io, buf: []u8) ![]const u8 {
@@ -282,36 +413,9 @@ fn readMemInfo(io: Io) !MemInfo {
     const n = try fr.interface.readSliceShort(&buf);
     const text = buf[0..n];
     return .{
-        .total = parseMemKb(text, "MemTotal:") * 1024,
-        .available = parseMemKb(text, "MemAvailable:") * 1024,
+        .total = format.parseMemKb(text, "MemTotal:") * 1024,
+        .available = format.parseMemKb(text, "MemAvailable:") * 1024,
     };
-}
-
-fn parseMemKb(text: []const u8, key: []const u8) u64 {
-    const idx = std.mem.indexOf(u8, text, key) orelse return 0;
-    const rest = std.mem.trimStart(u8, text[idx + key.len ..], " \t");
-    const end = std.mem.indexOfAny(u8, rest, " \t\n") orelse rest.len;
-    return std.fmt.parseInt(u64, rest[0..end], 10) catch 0;
-}
-
-fn formatUptime(buf: []u8, seconds: u64) []const u8 {
-    if (seconds == 0) return std.fmt.bufPrint(buf, "uptime unknown", .{}) catch "uptime unknown";
-    const days = seconds / 86_400;
-    const hours = (seconds % 86_400) / 3_600;
-    const mins = (seconds % 3_600) / 60;
-    return std.fmt.bufPrint(buf, "up {d}d {d}h {d}m", .{ days, hours, mins }) catch "up";
-}
-
-fn formatBytes(buf: []u8, bytes: u64) []const u8 {
-    const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB", "PiB" };
-    var value: f64 = @floatFromInt(bytes);
-    var unit: usize = 0;
-    while (value >= 1024.0 and unit + 1 < units.len) : (unit += 1) value /= 1024.0;
-    const result = if (unit == 0)
-        std.fmt.bufPrint(buf, "{d:.0} {s}", .{ value, units[unit] })
-    else
-        std.fmt.bufPrint(buf, "{d:.1} {s}", .{ value, units[unit] });
-    return result catch "?";
 }
 
 fn readDiskFree(path: []const u8) !DiskUsage {

@@ -8,9 +8,62 @@ self:
 let
   cfg = config.services.heimdash;
 
-  configFile = (pkgs.formats.json { }).generate "heimdash.json" {
-    inherit (cfg) listen mounts services;
+  percentType = lib.types.ints.between 0 100;
+
+  thresholdType =
+    defaultWarn: defaultCritical:
+    lib.types.submodule {
+      options = {
+        warn = lib.mkOption {
+          type = percentType;
+          default = defaultWarn;
+          description = "Warning threshold percent.";
+        };
+        critical = lib.mkOption {
+          type = percentType;
+          default = defaultCritical;
+          description = "Critical threshold percent.";
+        };
+      };
+    };
+
+  diskThresholdType = lib.types.submodule {
+    options = {
+      mount = lib.mkOption {
+        type = lib.types.str;
+        description = "Mount point this threshold overrides.";
+      };
+      warn = lib.mkOption {
+        type = percentType;
+        default = 80;
+        description = "Warning threshold percent.";
+      };
+      critical = lib.mkOption {
+        type = percentType;
+        default = 90;
+        description = "Critical threshold percent.";
+      };
+    };
   };
+
+  serviceNames = map (service: service.name) cfg.services;
+  nonEmptyServiceNames = lib.filter (name: name != "") serviceNames;
+  thresholdIsOrdered = threshold: threshold.warn < threshold.critical;
+  thresholdsAreOrdered =
+    cfg.thresholds == null
+    || (
+      thresholdIsOrdered cfg.thresholds.cpu
+      && thresholdIsOrdered cfg.thresholds.memory
+      && thresholdIsOrdered cfg.thresholds.disk
+      && lib.all thresholdIsOrdered cfg.thresholds.disks
+    );
+
+  configFile = (pkgs.formats.json { }).generate "heimdash.json" (
+    {
+      inherit (cfg) listen mounts services;
+    }
+    // lib.optionalAttrs (cfg.thresholds != null) { inherit (cfg) thresholds; }
+  );
 in
 {
   options.services.heimdash = {
@@ -54,6 +107,11 @@ in
               type = lib.types.str;
               description = "URL the link card opens.";
             };
+            check = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Optional URL to probe for reachability instead of url.";
+            };
           };
         }
       );
@@ -61,6 +119,7 @@ in
         {
           name = "Jellyfin";
           url = "http://media.lan:8096";
+          check = "http://media.lan:8096/health";
         }
         {
           name = "Nextcloud";
@@ -68,9 +127,80 @@ in
         }
       ];
     };
+
+    thresholds = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options = {
+            cpu = lib.mkOption {
+              type = thresholdType 75 90;
+              default = { };
+              description = "CPU health thresholds.";
+            };
+            memory = lib.mkOption {
+              type = thresholdType 80 90;
+              default = { };
+              description = "Memory health thresholds.";
+            };
+            disk = lib.mkOption {
+              type = thresholdType 80 90;
+              default = { };
+              description = "Default disk health thresholds.";
+            };
+            disks = lib.mkOption {
+              type = lib.types.listOf diskThresholdType;
+              default = [ ];
+              description = "Per-mount disk health threshold overrides.";
+            };
+          };
+        }
+      );
+      default = null;
+      example = {
+        cpu = {
+          warn = 70;
+          critical = 90;
+        };
+        disks = [
+          {
+            mount = "/mnt/media";
+            warn = 90;
+            critical = 97;
+          }
+        ];
+      };
+      description = ''
+        Optional metric health thresholds in percent. Keys: cpu, memory, disk,
+        and disks (per-mount overrides). Omitted fields use built-in defaults
+        (cpu 75/90, memory 80/90, disk 80/90).
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = lib.length nonEmptyServiceNames == lib.length (lib.unique nonEmptyServiceNames);
+        message = "services.heimdash.services names must be unique.";
+      }
+      {
+        assertion = lib.all (service: service.name != "") cfg.services;
+        message = "services.heimdash.services entries must have a non-empty name.";
+      }
+      {
+        assertion = lib.all (service: service.url != "") cfg.services;
+        message = "services.heimdash.services entries must have a non-empty url.";
+      }
+      {
+        assertion = lib.all (service: service.check == null || service.check != "") cfg.services;
+        message = "services.heimdash.services entries with check set must use a non-empty check URL.";
+      }
+      {
+        assertion = thresholdsAreOrdered;
+        message = "services.heimdash.thresholds warn values must be lower than critical values.";
+      }
+    ];
+
     systemd.services.heimdash = {
       description = "heimdash home-server dashboard";
       after = [ "network.target" ];
