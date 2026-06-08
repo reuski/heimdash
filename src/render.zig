@@ -3,6 +3,7 @@ const Io = std.Io;
 
 const format = @import("format.zig");
 const health = @import("health.zig");
+const metric = @import("metric.zig");
 
 pub const ServiceCard = struct {
     name: []const u8,
@@ -15,21 +16,10 @@ pub const ServiceSummary = struct {
     text: []const u8 = "",
 };
 
-pub const DiskUsage = struct { total: u64, free: u64 };
-pub const MemInfo = struct { total: u64, available: u64 };
+pub const MetricRow = metric.Row;
+pub const Metrics = metric.Snapshot;
 
-pub const MetricRow = struct {
-    label: []const u8,
-    percent: ?u64,
-    detail: []const u8,
-    state: health.State,
-};
-
-pub const Metrics = struct {
-    cpu: MetricRow,
-    memory: MetricRow,
-    disks: []const MetricRow,
-};
+const meter_cell_count = 48;
 
 pub const Services = struct {
     items: []const ServiceCard,
@@ -85,12 +75,17 @@ pub fn page(w: *Io.Writer, template: []const u8, data: Page) !void {
 }
 
 pub fn metrics(w: *Io.Writer, data: Metrics) !void {
-    try w.writeAll("<section id=\"metrics\"><h2>System</h2><ul id=\"system\">");
-    try metricRow(w, data.cpu);
-    try metricRow(w, data.memory);
-    try w.writeAll("</ul><h2>Disks</h2><ul id=\"disks\">");
-    for (data.disks) |row| try metricRow(w, row);
-    try w.writeAll("</ul></section>");
+    try w.writeAll("<section id=\"metrics\">");
+    for (data.sections) |section| {
+        try w.writeAll("<h2>");
+        try format.escape(w, section.title);
+        try w.writeAll("</h2><ul id=\"");
+        try format.escape(w, section.id);
+        try w.writeAll("\">");
+        for (section.rows) |row| try metricRow(w, row);
+        try w.writeAll("</ul>");
+    }
+    try w.writeAll("</section>");
 }
 
 pub fn services(w: *Io.Writer, data: Services) !void {
@@ -132,9 +127,148 @@ fn metricRow(w: *Io.Writer, row: MetricRow) !void {
     try w.writeAll(health.cssClass(row.state));
     try w.writeAll("\"><span class=\"label\">");
     try format.escape(w, row.label);
-    try w.print("</span><span class=\"bar\"><span style=\"width:{d}%\"></span></span><span class=\"free\">", .{row.percent orelse 0});
+    try w.writeAll("</span><span class=\"gauge\">");
+    try sparkline(w, row);
+    try metricBar(w, row);
+    try w.writeAll("</span><span class=\"free\">");
     try format.escape(w, row.detail);
     try w.writeAll("</span></li>");
+}
+
+fn metricBar(w: *Io.Writer, row: MetricRow) !void {
+    if (row.segments.len == 0) {
+        try w.writeAll("<span class=\"bar is-led\">");
+        try meterRow(w, "is-single", row.percent orelse 0);
+        try meterRow(w, "is-single", row.percent orelse 0);
+        try w.writeAll("</span>");
+        return;
+    }
+
+    try w.writeAll("<span class=\"bar is-led is-split\">");
+    for (row.segments) |segment| {
+        try meterRow(w, signalClass(segment.signal), segment.percent);
+    }
+    try w.writeAll("</span>");
+}
+
+const spark_resolution = 120;
+
+const SparkBucket = struct { lo: u64, hi: u64, mean: u64 };
+
+fn sparkline(w: *Io.Writer, row: MetricRow) !void {
+    const fixed_domain = row.percent != null and !row.spark_relative;
+    const count = @min(row.history.len, spark_resolution);
+    var buckets: [spark_resolution]?SparkBucket = undefined;
+    sparkBuckets(row.history, buckets[0..count]);
+    const span = if (count > 1) count - 1 else 1;
+    try w.print("<span class=\"spark\"><svg class=\"spark-svg\" viewBox=\"0 0 {d} 100\" preserveAspectRatio=\"none\" aria-hidden=\"true\">", .{span});
+    if (count > 1) {
+        const ceiling: u64 = if (fixed_domain) 100 else @max(1, sparkCeiling(buckets[0..count]));
+        try sparkTrace(w, buckets[0..count], ceiling);
+    }
+    try w.writeAll("</svg></span>");
+}
+
+fn sparkBuckets(history: []const ?u64, buckets: []?SparkBucket) void {
+    for (buckets, 0..) |*bucket, k| {
+        const lo = k * history.len / buckets.len;
+        const hi = (k + 1) * history.len / buckets.len;
+        var min_value: u64 = std.math.maxInt(u64);
+        var max_value: u64 = 0;
+        var sum: u128 = 0;
+        var count: u64 = 0;
+        for (history[lo..hi]) |sample| {
+            if (sample) |value| {
+                min_value = @min(min_value, value);
+                max_value = @max(max_value, value);
+                sum += value;
+                count += 1;
+            }
+        }
+        bucket.* = if (count == 0) null else .{ .lo = min_value, .hi = max_value, .mean = @intCast(sum / count) };
+    }
+}
+
+fn sparkCeiling(buckets: []const ?SparkBucket) u64 {
+    var result: u64 = 0;
+    for (buckets) |maybe| {
+        if (maybe) |bucket| result = @max(result, bucket.hi);
+    }
+    return result;
+}
+
+fn sparkTrace(w: *Io.Writer, buckets: []const ?SparkBucket, ceiling: u64) !void {
+    var i: usize = 0;
+    while (i < buckets.len) {
+        if (buckets[i] == null) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < buckets.len and buckets[i] != null) : (i += 1) {}
+        const run = buckets[start..i];
+        if (run.len < 2) continue;
+        try sparkBand(w, run, start, ceiling);
+        try sparkMeanLine(w, run, start, ceiling);
+    }
+}
+
+fn sparkBand(w: *Io.Writer, run: []const ?SparkBucket, start: usize, ceiling: u64) !void {
+    var has_range = false;
+    for (run) |maybe| {
+        const bucket = maybe.?;
+        if (bucket.hi != bucket.lo) {
+            has_range = true;
+            break;
+        }
+    }
+    if (!has_range) return;
+
+    try w.writeAll("<polygon class=\"spark-band\" points=\"");
+    for (run, start..) |maybe, x| {
+        if (x != start) try w.writeByte(' ');
+        try w.print("{d},{d}", .{ x, 100 - metric.relativePercent(maybe.?.hi, ceiling) });
+    }
+    var j = run.len;
+    while (j > 0) {
+        j -= 1;
+        try w.print(" {d},{d}", .{ start + j, 100 - metric.relativePercent(run[j].?.lo, ceiling) });
+    }
+    try w.writeAll("\" />");
+}
+
+fn sparkMeanLine(w: *Io.Writer, run: []const ?SparkBucket, start: usize, ceiling: u64) !void {
+    try w.writeAll("<polyline class=\"spark-line\" points=\"");
+    for (run, start..) |maybe, x| {
+        if (x != start) try w.writeByte(' ');
+        try w.print("{d},{d}", .{ x, 100 - metric.relativePercent(maybe.?.mean, ceiling) });
+    }
+    try w.writeAll("\" />");
+}
+
+fn meterRow(w: *Io.Writer, class: []const u8, percent: u64) !void {
+    const lit = litCellCount(percent);
+    try w.print("<span class=\"meter-row {s}\">", .{class});
+    for (0..meter_cell_count) |i| {
+        if (i < lit) {
+            try w.writeAll("<span class=\"led is-lit\"></span>");
+        } else {
+            try w.writeAll("<span class=\"led\"></span>");
+        }
+    }
+    try w.writeAll("</span>");
+}
+
+fn litCellCount(percent: u64) usize {
+    const pct = @min(percent, 100);
+    return @intCast((@as(u128, pct) * meter_cell_count + 99) / 100);
+}
+
+fn signalClass(signal: metric.Signal) []const u8 {
+    return switch (signal) {
+        .down => "is-down",
+        .up => "is-up",
+    };
 }
 
 test "service card rendering preserves state summary and escaping" {
@@ -176,27 +310,155 @@ test "metric row rendering preserves classes width and escaping" {
         .state = .unknown,
     });
 
+    const html = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, html, "<li class=\"is-unknown\"><span class=\"label\">Disk &lt;root&gt;</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"bar is-led\">") != null);
+    try std.testing.expectEqual(@as(usize, 2), countOccurrences(html, "meter-row is-single"));
+    try std.testing.expectEqual(@as(usize, meter_cell_count * 2), countOccurrences(html, "class=\"led"));
+    try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"free\">-- free</span></li>") != null);
+}
+
+test "metric row rendering supports split meter segments" {
+    const segments = [_]metric.Segment{
+        .{ .signal = .down, .percent = 12 },
+        .{ .signal = .up, .percent = 4 },
+    };
+    var aw: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+
+    try metricRow(&aw.writer, .{
+        .label = "Network",
+        .percent = null,
+        .detail = "\u{25BC} 1.0M/s \u{25B2} 512B/s",
+        .state = .ok,
+        .segments = &segments,
+    });
+
+    const html = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"bar is-led is-split\">") != null);
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(html, "meter-row is-down"));
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(html, "meter-row is-up"));
+    try std.testing.expectEqual(@as(usize, meter_cell_count * 2), countOccurrences(html, "class=\"led"));
+    try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"free\">\u{25BC} 1.0M/s \u{25B2} 512B/s</span></li>") != null);
+}
+
+test "sparkline emits an empty svg wrapper when history is too short to plot" {
+    var aw: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+
+    try sparkline(&aw.writer, .{ .label = "CPU", .percent = 50, .detail = "", .state = .ok });
+
     try std.testing.expectEqualStrings(
-        "<li class=\"is-unknown\"><span class=\"label\">Disk &lt;root&gt;</span><span class=\"bar\"><span style=\"width:0%\"></span></span><span class=\"free\">-- free</span></li>",
+        "<span class=\"spark\"><svg class=\"spark-svg\" viewBox=\"0 0 1 100\" preserveAspectRatio=\"none\" aria-hidden=\"true\"></svg></span>",
         aw.written(),
     );
 }
 
+test "sparkline inverts y over a fixed percent domain" {
+    const history = [_]?u64{ 0, 50, 100 };
+    var aw: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+
+    try sparkline(&aw.writer, .{ .label = "CPU", .percent = 50, .detail = "", .state = .ok, .history = &history });
+
+    const html = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, html, "viewBox=\"0 0 2 100\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<polyline class=\"spark-line\" points=\"0,100 1,50 2,0\" />") != null);
+}
+
+test "sparkline relative-scales rows that lack a fixed percent domain" {
+    const history = [_]?u64{ 200, 400, 800 };
+    const cases = [_]MetricRow{
+        .{ .label = "Network", .percent = null, .detail = "", .state = .ok, .history = &history },
+        .{ .label = "/srv", .percent = 42, .detail = "", .state = .ok, .history = &history, .spark_relative = true },
+    };
+
+    for (cases) |row| {
+        var aw: Io.Writer.Allocating = .init(std.testing.allocator);
+        defer aw.deinit();
+        try sparkline(&aw.writer, row);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "points=\"0,75 1,50 2,0\"") != null);
+    }
+}
+
+test "sparkline splits the trace into segments across gaps and drops lone samples" {
+    const history = [_]?u64{ 10, 20, null, 30, null, 40, 50 };
+    var aw: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+
+    try sparkline(&aw.writer, .{ .label = "CPU", .percent = 50, .detail = "", .state = .ok, .history = &history });
+
+    const html = aw.written();
+    try std.testing.expectEqual(@as(usize, 2), countOccurrences(html, "<polyline"));
+    try std.testing.expect(std.mem.indexOf(u8, html, "points=\"0,90 1,80\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "points=\"5,60 6,50\"") != null);
+}
+
+test "sparkBuckets reduces samples to min, max, and mean and marks empty buckets as gaps" {
+    const history = [_]?u64{ 10, 20, null, 40, 60, 80 };
+    var buckets: [3]?SparkBucket = undefined;
+
+    sparkBuckets(&history, &buckets);
+
+    try std.testing.expectEqual(@as(?SparkBucket, .{ .lo = 10, .hi = 20, .mean = 15 }), buckets[0]);
+    try std.testing.expectEqual(@as(?SparkBucket, .{ .lo = 40, .hi = 40, .mean = 40 }), buckets[1]);
+    try std.testing.expectEqual(@as(?SparkBucket, .{ .lo = 60, .hi = 80, .mean = 70 }), buckets[2]);
+}
+
+test "sparkline draws a min/max envelope band under the mean line for aggregated buckets" {
+    var history: [spark_resolution * 2]?u64 = undefined;
+    for (&history, 0..) |*sample, i| sample.* = if (i % 2 == 0) @as(u64, 20) else 80;
+    var aw: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+
+    try sparkline(&aw.writer, .{ .label = "CPU", .percent = 50, .detail = "", .state = .ok, .history = &history });
+
+    const html = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, html, "viewBox=\"0 0 119 100\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(html, "<polygon class=\"spark-band\""));
+    const band = html[std.mem.indexOf(u8, html, "<polygon").?..];
+    try std.testing.expect(std.mem.indexOf(u8, band, "0,20") != null);
+    try std.testing.expect(std.mem.indexOf(u8, band, "0,80") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<polyline class=\"spark-line\" points=\"0,50 1,50") != null);
+}
+
+test "meter cell counts round up visible values and cap at full scale" {
+    try std.testing.expectEqual(@as(usize, 0), litCellCount(0));
+    try std.testing.expectEqual(@as(usize, 1), litCellCount(1));
+    try std.testing.expectEqual(@as(usize, meter_cell_count / 2), litCellCount(50));
+    try std.testing.expectEqual(@as(usize, meter_cell_count), litCellCount(100));
+    try std.testing.expectEqual(@as(usize, meter_cell_count), litCellCount(120));
+}
+
+fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, i, needle)) |idx| {
+        count += 1;
+        i = idx + needle.len;
+    }
+    return count;
+}
+
 test "metrics rendering preserves morph targets" {
+    const system = [_]MetricRow{
+        .{ .label = "CPU", .percent = 12, .detail = "load 0.25", .state = .ok },
+        .{ .label = "Memory", .percent = 75, .detail = "1.0 GiB free", .state = .warn },
+    };
     const disks = [_]MetricRow{.{
         .label = "/srv",
         .percent = 42,
         .detail = "58.0 GiB free",
         .state = .ok,
     }};
+    const sections = [_]metric.Section{
+        .{ .id = "system", .title = "System", .rows = &system },
+        .{ .id = "disks", .title = "Disks", .rows = &disks },
+    };
     var aw: Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
 
-    try metrics(&aw.writer, .{
-        .cpu = .{ .label = "CPU", .percent = 12, .detail = "load 0.25", .state = .ok },
-        .memory = .{ .label = "Memory", .percent = 75, .detail = "1.0 GiB free", .state = .warn },
-        .disks = &disks,
-    });
+    try metrics(&aw.writer, .{ .sections = &sections });
 
     const html = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, html, "<section id=\"metrics\">") != null);
