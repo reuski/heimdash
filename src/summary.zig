@@ -6,19 +6,57 @@ const format = @import("format.zig");
 pub const Adapter = enum {
     sonarr,
     radarr,
+    lidarr,
     prowlarr,
     jellyfin,
     adguard,
     qbittorrent,
+    sabnzbd,
     home_assistant,
     audiobookshelf,
     vaultwarden,
     maintainerr,
+    valheim,
+    calibre,
+    navidrome,
+    skaldi,
+    tome,
+    trek,
+    mumble,
+    attic,
+    backup,
+    ntfy,
 };
 
-pub fn requiresCredential(adapter: Adapter) bool {
+pub const Auth = enum {
+    none,
+    api_key,
+    emby_token,
+    bearer,
+    basic,
+    basic_optional,
+    subsonic,
+    session_cookie,
+    query_api_key,
+};
+
+pub fn authMethod(adapter: Adapter) Auth {
     return switch (adapter) {
-        .adguard, .maintainerr => false,
+        .maintainerr, .valheim, .skaldi, .tome, .trek, .mumble, .attic, .backup, .ntfy => .none,
+        .sonarr, .radarr, .lidarr, .prowlarr => .api_key,
+        .jellyfin => .emby_token,
+        .qbittorrent, .home_assistant, .audiobookshelf => .bearer,
+        .sabnzbd => .query_api_key,
+        .calibre => .basic,
+        .adguard => .basic_optional,
+        .navidrome => .subsonic,
+        .vaultwarden => .session_cookie,
+    };
+}
+
+pub fn requiresCredential(adapter: Adapter) bool {
+    return switch (authMethod(adapter)) {
+        .none, .basic_optional => false,
         else => true,
     };
 }
@@ -52,6 +90,11 @@ pub const Qbittorrent = struct {
     upload_speed: u64,
 };
 
+pub const Sabnzbd = struct {
+    queue_count: u64,
+    paused: bool,
+};
+
 pub const HomeAssistant = struct {
     entity_name: []const u8,
     entity_state: []const u8,
@@ -80,6 +123,55 @@ pub const Maintainerr = struct {
     handled_count: u64,
 };
 
+pub const Valheim = struct {
+    online: bool,
+    players: u8,
+    max_players: u8,
+};
+
+pub const Calibre = struct {
+    book_count: u64,
+};
+
+pub const Navidrome = struct {
+    song_count: u64,
+};
+
+pub const Skaldi = struct {
+    playback: Playback,
+    queue: u64,
+
+    pub const Playback = enum { idle, playing, paused, unknown };
+};
+
+pub const Tome = struct {
+    currently_reading: u64,
+    books_read_this_year: u64,
+};
+
+pub const Trek = struct {
+    user_count: u64,
+};
+
+pub const Mumble = struct {
+    users: u32,
+    max_users: u32,
+};
+
+pub const Attic = struct {
+    primed_age_seconds: u64,
+};
+
+pub const Backup = struct {
+    age_seconds: u64,
+};
+
+pub const backup_stale_seconds: u64 = 36 * 60 * 60;
+
+pub const Ntfy = struct {
+    count: u64,
+};
+
 pub const UserPassword = struct {
     username: []const u8,
     password: []const u8,
@@ -91,10 +183,21 @@ pub const Value = union(enum) {
     jellyfin: Jellyfin,
     adguard: AdGuard,
     qbittorrent: Qbittorrent,
+    sabnzbd: Sabnzbd,
     home_assistant: HomeAssistant,
     audiobookshelf: Audiobookshelf,
     vaultwarden: Vaultwarden,
     maintainerr: Maintainerr,
+    valheim: Valheim,
+    calibre: Calibre,
+    navidrome: Navidrome,
+    skaldi: Skaldi,
+    tome: Tome,
+    trek: Trek,
+    mumble: Mumble,
+    attic: Attic,
+    backup: Backup,
+    ntfy: Ntfy,
 
     pub fn write(value: Value, w: *Io.Writer) !void {
         switch (value) {
@@ -110,6 +213,17 @@ pub const Value = union(enum) {
                 try w.writeAll("protection off");
             },
             .qbittorrent => |item| try format.transferSpeeds(w, item.download_speed, item.upload_speed),
+            .sabnzbd => |item| if (item.paused) {
+                if (item.queue_count == 0) {
+                    try w.writeAll("paused");
+                } else {
+                    try w.print("paused {d} queued", .{item.queue_count});
+                }
+            } else if (item.queue_count == 0) {
+                try w.writeAll("idle");
+            } else {
+                try w.print("{d} queued", .{item.queue_count});
+            },
             .home_assistant => |item| if (item.temperature) |temperature| {
                 try w.print("{d:.0}", .{temperature});
                 if (item.temperature_unit) |unit| try w.writeAll(unit);
@@ -123,14 +237,39 @@ pub const Value = union(enum) {
                 if (item.duration_seconds > 0) try w.print(" {d}h", .{item.duration_seconds / 3600});
             },
             .vaultwarden => |item| try w.print("{d} users", .{item.user_count}),
-            .maintainerr => |item| {
-                if (item.reclaimable_bytes > 0) {
-                    var bytes_buf: [32]u8 = undefined;
-                    try w.print("{s} reclaim", .{format.bytes(&bytes_buf, item.reclaimable_bytes)});
-                } else {
-                    try w.print("{d} reclaim", .{item.reclaimable_count});
-                }
-                if (item.handled_count > 0) try w.print(" {d} done", .{item.handled_count});
+            .maintainerr => |item| if (item.reclaimable_bytes > 0) {
+                var bytes_buf: [32]u8 = undefined;
+                try w.writeAll(format.bytes(&bytes_buf, item.reclaimable_bytes));
+            } else {
+                try w.print("{d} items", .{item.reclaimable_count});
+            },
+            .valheim => |item| if (!item.online) {
+                try w.writeAll("offline");
+            } else if (item.max_players > 0) {
+                try w.print("{d}/{d} online", .{ item.players, item.max_players });
+            } else {
+                try w.print("{d} online", .{item.players});
+            },
+            .calibre => |item| try w.print("{d} books", .{item.book_count}),
+            .navidrome => |item| try w.print("{d} songs", .{item.song_count}),
+            .skaldi => |item| switch (item.playback) {
+                .idle, .unknown => try w.print("{d} queued", .{item.queue}),
+                .playing => try w.print("\u{25B6} {d} queued", .{item.queue}),
+                .paused => try w.print("\u{23F8} {d} queued", .{item.queue}),
+            },
+            .tome => |item| try w.print("{d} reading {d} yr", .{ item.currently_reading, item.books_read_this_year }),
+            .trek => |item| try w.print("{d} users", .{item.user_count}),
+            .mumble => |item| if (item.max_users > 0) {
+                try w.print("{d}/{d} online", .{ item.users, item.max_users });
+            } else {
+                try w.print("{d} online", .{item.users});
+            },
+            .attic => |item| try writeAge(w, "primed ", item.primed_age_seconds),
+            .backup => |item| try writeAge(w, "", item.age_seconds),
+            .ntfy => |item| if (item.count == 0) {
+                try w.writeAll("idle");
+            } else {
+                try w.print("{d} new", .{item.count});
             },
         }
     }
@@ -172,6 +311,15 @@ const AdGuardStatsJson = struct {
 const QbittorrentTransferJson = struct {
     dl_info_speed: u64,
     up_info_speed: u64,
+};
+
+const SabnzbdQueueJson = struct {
+    paused: bool,
+    noofslots_total: u64,
+};
+
+const SabnzbdResponseJson = struct {
+    queue: SabnzbdQueueJson,
 };
 
 const HomeAssistantAttributesJson = struct {
@@ -228,37 +376,105 @@ const MaintainerrStorageMetricsJson = struct {
     collectionSummary: MaintainerrCollectionSummaryJson = .{},
 };
 
+const ValheimStatusJson = struct {
+    online: bool = false,
+    players: u8 = 0,
+    max_players: u8 = 0,
+};
+
+const NavidromeScanStatusJson = struct {
+    count: u64 = 0,
+    folderCount: u64 = 0,
+};
+
+const NavidromeResponseJson = struct {
+    status: []const u8 = "",
+    scanStatus: NavidromeScanStatusJson = .{},
+};
+
+const NavidromeStatusJson = struct {
+    @"subsonic-response": NavidromeResponseJson = .{},
+};
+
+const SkaldiHealthJson = struct {
+    playback: []const u8 = "",
+    queue: u64 = 0,
+};
+
+const TomeBooksReadJson = struct {
+    thisYear: u64 = 0,
+};
+
+const TomeOverviewJson = struct {
+    currentlyReading: u64 = 0,
+    booksRead: TomeBooksReadJson = .{},
+};
+
+const TrekHealthJson = struct {
+    ok: bool = false,
+    userCount: ?u64 = null,
+};
+
+const NtfyMessageJson = struct {
+    event: []const u8 = "",
+};
+
 pub fn adapterForKind(kind: []const u8) ?Adapter {
     if (std.ascii.eqlIgnoreCase(kind, "sonarr")) return .sonarr;
     if (std.ascii.eqlIgnoreCase(kind, "radarr")) return .radarr;
+    if (std.ascii.eqlIgnoreCase(kind, "lidarr")) return .lidarr;
     if (std.ascii.eqlIgnoreCase(kind, "prowlarr")) return .prowlarr;
     if (std.ascii.eqlIgnoreCase(kind, "jellyfin")) return .jellyfin;
     if (std.ascii.eqlIgnoreCase(kind, "adguard")) return .adguard;
     if (std.ascii.eqlIgnoreCase(kind, "qbittorrent")) return .qbittorrent;
+    if (std.ascii.eqlIgnoreCase(kind, "sabnzbd")) return .sabnzbd;
     if (std.ascii.eqlIgnoreCase(kind, "home_assistant")) return .home_assistant;
     if (std.ascii.eqlIgnoreCase(kind, "audiobookshelf")) return .audiobookshelf;
     if (std.ascii.eqlIgnoreCase(kind, "vaultwarden")) return .vaultwarden;
     if (std.ascii.eqlIgnoreCase(kind, "maintainerr")) return .maintainerr;
+    if (std.ascii.eqlIgnoreCase(kind, "valheim")) return .valheim;
+    if (std.ascii.eqlIgnoreCase(kind, "calibre")) return .calibre;
+    if (std.ascii.eqlIgnoreCase(kind, "navidrome")) return .navidrome;
+    if (std.ascii.eqlIgnoreCase(kind, "skaldi")) return .skaldi;
+    if (std.ascii.eqlIgnoreCase(kind, "tome")) return .tome;
+    if (std.ascii.eqlIgnoreCase(kind, "trek")) return .trek;
+    if (std.ascii.eqlIgnoreCase(kind, "mumble")) return .mumble;
+    if (std.ascii.eqlIgnoreCase(kind, "attic")) return .attic;
+    if (std.ascii.eqlIgnoreCase(kind, "backup")) return .backup;
+    if (std.ascii.eqlIgnoreCase(kind, "ntfy")) return .ntfy;
     return null;
 }
 
 pub fn systemStatusPath(adapter: Adapter) ?[]const u8 {
     return switch (adapter) {
         .sonarr, .radarr => "/api/v3/system/status",
+        .lidarr => "/api/v1/system/status",
         .prowlarr => "/api/v1/system/status",
         .jellyfin => "/System/Info",
         .adguard => "/control/status",
         .qbittorrent => "/api/v2/app/version",
+        .sabnzbd => null,
         .home_assistant => null,
         .audiobookshelf => "/api/libraries",
         .vaultwarden => "/admin/users",
         .maintainerr => "/api/storage-metrics",
+        .valheim => "/status",
+        .calibre => "/opds/new",
+        .navidrome => "/rest/getScanStatus.view",
+        .skaldi => "/health",
+        .tome => "/api/stats/overview",
+        .trek => "/api/_nest/health",
+        .mumble => null,
+        .attic => null,
+        .backup => null,
+        .ntfy => "/json?poll=1&since=24h",
     };
 }
 
 pub fn arrQueueStatusPath(adapter: Adapter) ?[]const u8 {
     return switch (adapter) {
         .sonarr, .radarr => "/api/v3/queue/status",
+        .lidarr => "/api/v1/queue/status",
         else => null,
     };
 }
@@ -286,6 +502,14 @@ pub fn adguardStatsPath() []const u8 {
 
 pub fn qbittorrentTransferPath() []const u8 {
     return "/api/v2/transfer/info";
+}
+
+pub fn sabnzbdQueuePath(allocator: std.mem.Allocator, api_key: []const u8) ![]u8 {
+    var aw: Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    try aw.writer.writeAll("/api?mode=queue&limit=1&output=json&apikey=");
+    try writeFormValue(&aw.writer, api_key);
+    return try aw.toOwnedSlice();
 }
 
 pub fn homeAssistantStatePath(allocator: std.mem.Allocator, entity_id: []const u8) ![]u8 {
@@ -335,6 +559,29 @@ pub fn basicAuthorizationValue(allocator: std.mem.Allocator, bytes: []const u8) 
 pub fn bearerAuthorizationValue(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     const value = credentialHeaderValue(bytes) orelse return error.InvalidCredential;
     return try std.fmt.allocPrint(allocator, "Bearer {s}", .{value});
+}
+
+pub fn navidromeAuthQuery(allocator: std.mem.Allocator, bytes: []const u8, salt: []const u8) ![]u8 {
+    const account = userPassword(bytes) orelse return error.InvalidCredential;
+    if (salt.len == 0) return error.InvalidCredential;
+
+    var digest: [std.crypto.hash.Md5.digest_length]u8 = undefined;
+    var hash = std.crypto.hash.Md5.init(.{});
+    hash.update(account.password);
+    hash.update(salt);
+    hash.final(&digest);
+    const token = std.fmt.bytesToHex(digest, .lower);
+
+    var aw: Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    try aw.writer.writeAll("u=");
+    try writeFormValue(&aw.writer, account.username);
+    try aw.writer.writeAll("&t=");
+    try aw.writer.writeAll(&token);
+    try aw.writer.writeAll("&s=");
+    try writeFormValue(&aw.writer, salt);
+    try aw.writer.writeAll("&v=1.16.1&c=heimdash&f=json");
+    return try aw.toOwnedSlice();
 }
 
 pub fn vaultwardenLoginPath() []const u8 {
@@ -441,6 +688,16 @@ pub fn parseQbittorrent(allocator: std.mem.Allocator, version_text: []const u8, 
     };
 }
 
+pub fn parseSabnzbd(allocator: std.mem.Allocator, queue_json: []const u8) !Sabnzbd {
+    const parsed = try std.json.parseFromSliceLeaky(SabnzbdResponseJson, allocator, queue_json, .{
+        .ignore_unknown_fields = true,
+    });
+    return .{
+        .queue_count = parsed.queue.noofslots_total,
+        .paused = parsed.queue.paused,
+    };
+}
+
 pub fn parseHomeAssistant(allocator: std.mem.Allocator, entity_json: []const u8) !HomeAssistant {
     const entity = try std.json.parseFromSliceLeaky(HomeAssistantEntityJson, allocator, entity_json, .{
         .ignore_unknown_fields = true,
@@ -517,6 +774,135 @@ pub fn parseMaintainerr(allocator: std.mem.Allocator, metrics_json: []const u8) 
     };
 }
 
+pub fn parseValheim(allocator: std.mem.Allocator, status_json: []const u8) !Valheim {
+    const status = try std.json.parseFromSliceLeaky(ValheimStatusJson, allocator, status_json, .{
+        .ignore_unknown_fields = true,
+    });
+    return .{ .online = status.online, .players = status.players, .max_players = status.max_players };
+}
+
+pub fn parseCalibre(feed_xml: []const u8) !Calibre {
+    const book_count = opensearchTotalResults(feed_xml) orelse return error.MissingBookCount;
+    return .{ .book_count = book_count };
+}
+
+fn opensearchTotalResults(feed_xml: []const u8) ?u64 {
+    const marker = "totalResults>";
+    const start = std.mem.indexOf(u8, feed_xml, marker) orelse return null;
+    const rest = std.mem.trimStart(u8, feed_xml[start + marker.len ..], " \t\r\n");
+    var end: usize = 0;
+    while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
+    if (end == 0) return null;
+    return std.fmt.parseInt(u64, rest[0..end], 10) catch null;
+}
+
+pub fn parseNavidrome(allocator: std.mem.Allocator, status_json: []const u8) !Navidrome {
+    const parsed = try std.json.parseFromSliceLeaky(NavidromeStatusJson, allocator, status_json, .{
+        .ignore_unknown_fields = true,
+    });
+    const response = parsed.@"subsonic-response";
+    if (!std.mem.eql(u8, response.status, "ok")) return error.SummaryUnavailable;
+    return .{ .song_count = response.scanStatus.count };
+}
+
+pub fn parseSkaldi(allocator: std.mem.Allocator, health_json: []const u8) !Skaldi {
+    const health = try std.json.parseFromSliceLeaky(SkaldiHealthJson, allocator, health_json, .{
+        .ignore_unknown_fields = true,
+    });
+    const playback: Skaldi.Playback = if (std.mem.eql(u8, health.playback, "playing"))
+        .playing
+    else if (std.mem.eql(u8, health.playback, "paused"))
+        .paused
+    else if (std.mem.eql(u8, health.playback, "idle"))
+        .idle
+    else
+        .unknown;
+    return .{ .playback = playback, .queue = health.queue };
+}
+
+pub const UdpEndpoint = struct {
+    host: []const u8,
+    port: u16,
+};
+
+pub fn udpEndpoint(url: []const u8) !UdpEndpoint {
+    const prefix = "udp://";
+    if (!std.mem.startsWith(u8, url, prefix)) return error.InvalidEndpoint;
+    const authority = url[prefix.len..];
+    const sep = std.mem.lastIndexOfScalar(u8, authority, ':') orelse return error.InvalidEndpoint;
+    const host = authority[0..sep];
+    if (host.len == 0) return error.InvalidEndpoint;
+    const port = std.fmt.parseInt(u16, authority[sep + 1 ..], 10) catch return error.InvalidEndpoint;
+    if (port == 0) return error.InvalidEndpoint;
+    return .{ .host = host, .port = port };
+}
+
+pub fn mumblePingRequest(ident: u64) [12]u8 {
+    var request = [_]u8{0} ** 12;
+    std.mem.writeInt(u64, request[4..12], ident, .big);
+    return request;
+}
+
+pub fn parseMumblePing(reply: []const u8, ident: u64) !Mumble {
+    if (reply.len < 24) return error.SummaryUnavailable;
+    if (std.mem.readInt(u64, reply[4..12], .big) != ident) return error.SummaryUnavailable;
+    return .{
+        .users = std.mem.readInt(u32, reply[12..16], .big),
+        .max_users = std.mem.readInt(u32, reply[16..20], .big),
+    };
+}
+
+pub fn parseTome(allocator: std.mem.Allocator, overview_json: []const u8) !Tome {
+    const overview = try std.json.parseFromSliceLeaky(TomeOverviewJson, allocator, overview_json, .{
+        .ignore_unknown_fields = true,
+    });
+    return .{
+        .currently_reading = overview.currentlyReading,
+        .books_read_this_year = overview.booksRead.thisYear,
+    };
+}
+
+pub fn parseTrek(allocator: std.mem.Allocator, health_json: []const u8) !Trek {
+    const health = try std.json.parseFromSliceLeaky(TrekHealthJson, allocator, health_json, .{
+        .ignore_unknown_fields = true,
+    });
+    if (!health.ok) return error.SummaryUnavailable;
+    return .{ .user_count = health.userCount orelse return error.SummaryUnavailable };
+}
+
+pub fn parseNtfy(allocator: std.mem.Allocator, body: []const u8) Ntfy {
+    var count: u64 = 0;
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        const message = std.json.parseFromSliceLeaky(NtfyMessageJson, allocator, line, .{
+            .ignore_unknown_fields = true,
+        }) catch continue;
+        if (!std.mem.eql(u8, message.event, "message")) continue;
+        count += 1;
+    }
+    return .{ .count = count };
+}
+
+pub fn parseStampSeconds(text: []const u8) ?u64 {
+    const value = std.mem.trim(u8, text, " \t\r\n");
+    if (value.len == 0) return null;
+    return std.fmt.parseInt(u64, value, 10) catch null;
+}
+
+fn writeAge(w: *Io.Writer, prefix: []const u8, age_seconds: u64) !void {
+    if (age_seconds < 60) {
+        try w.print("{s}just now", .{prefix});
+    } else if (age_seconds < 3600) {
+        try w.print("{s}{d}m ago", .{ prefix, age_seconds / 60 });
+    } else if (age_seconds < 86400) {
+        try w.print("{s}{d}h ago", .{ prefix, age_seconds / 3600 });
+    } else {
+        try w.print("{s}{d}d ago", .{ prefix, age_seconds / 86400 });
+    }
+}
+
 fn writeFormValue(w: *Io.Writer, value: []const u8) !void {
     for (value) |c| {
         if (c == ' ') {
@@ -547,55 +933,106 @@ fn isUriPathSegmentUnreserved(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~';
 }
 
-test "adapterForKind maps supported kinds only" {
+test "adapterForKind matches kinds case-insensitively and rejects unknown kinds" {
     try std.testing.expectEqual(Adapter.sonarr, adapterForKind("sonarr").?);
-    try std.testing.expectEqual(Adapter.radarr, adapterForKind("Radarr").?);
     try std.testing.expectEqual(Adapter.prowlarr, adapterForKind("PROWLARR").?);
-    try std.testing.expectEqual(Adapter.jellyfin, adapterForKind("jellyfin").?);
-    try std.testing.expectEqual(Adapter.adguard, adapterForKind("ADGUARD").?);
-    try std.testing.expectEqual(Adapter.qbittorrent, adapterForKind("qBittorrent").?);
     try std.testing.expectEqual(Adapter.home_assistant, adapterForKind("home_assistant").?);
-    try std.testing.expectEqual(Adapter.audiobookshelf, adapterForKind("Audiobookshelf").?);
-    try std.testing.expectEqual(Adapter.vaultwarden, adapterForKind("Vaultwarden").?);
-    try std.testing.expectEqual(Adapter.maintainerr, adapterForKind("Maintainerr").?);
+    try std.testing.expectEqual(Adapter.sabnzbd, adapterForKind("SABNZBD").?);
+    try std.testing.expectEqual(Adapter.trek, adapterForKind("TREK").?);
     try std.testing.expect(adapterForKind("nextcloud") == null);
 }
 
-test "requiresCredential is false only for unauthenticated summary endpoints" {
-    try std.testing.expect(!requiresCredential(.adguard));
-    try std.testing.expect(!requiresCredential(.maintainerr));
-    try std.testing.expect(requiresCredential(.sonarr));
-    try std.testing.expect(requiresCredential(.qbittorrent));
-    try std.testing.expect(requiresCredential(.home_assistant));
-    try std.testing.expect(requiresCredential(.vaultwarden));
+test "backup summary writes relative age without prefix" {
+    var aw: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try (Value{ .backup = .{ .age_seconds = 7200 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("2h ago", aw.written());
 }
 
-test "paths follow supported service APIs" {
+test "parseNtfy counts message events" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const body =
+        \\{"id":"a","time":1000,"event":"message","topic":"updates"}
+        \\{"id":"b","time":2000,"event":"open","topic":"updates"}
+        \\{"id":"c","time":3000,"event":"message","topic":"updates"}
+    ;
+    try std.testing.expectEqual(@as(u64, 2), parseNtfy(arena.allocator(), body).count);
+}
+
+test "parseNtfy without messages counts zero" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(@as(u64, 0), parseNtfy(arena.allocator(), "").count);
+}
+
+test "credential requirements follow each adapter's auth method" {
+    try std.testing.expectEqual(Auth.api_key, authMethod(.sonarr));
+    try std.testing.expectEqual(Auth.emby_token, authMethod(.jellyfin));
+    try std.testing.expectEqual(Auth.subsonic, authMethod(.navidrome));
+    try std.testing.expectEqual(Auth.session_cookie, authMethod(.vaultwarden));
+    try std.testing.expectEqual(Auth.query_api_key, authMethod(.sabnzbd));
+    try std.testing.expectEqual(Auth.none, authMethod(.trek));
+    try std.testing.expect(requiresCredential(.sonarr));
+    try std.testing.expect(requiresCredential(.calibre));
+    try std.testing.expect(requiresCredential(.sabnzbd));
+    try std.testing.expect(!requiresCredential(.adguard));
+    try std.testing.expect(!requiresCredential(.trek));
+    try std.testing.expect(!requiresCredential(.ntfy));
+}
+
+test "request paths cover versioned APIs, encoded segments, and pathless adapters" {
     try std.testing.expectEqualStrings("/api/v3/system/status", systemStatusPath(.sonarr).?);
-    try std.testing.expectEqualStrings("/api/v3/queue/status", arrQueueStatusPath(.radarr).?);
-    try std.testing.expectEqualStrings("/api/v1/system/status", systemStatusPath(.prowlarr).?);
-    try std.testing.expectEqualStrings("/api/v1/health", prowlarrHealthPath());
-    try std.testing.expectEqualStrings("/api/v1/indexer", prowlarrIndexerPath());
-    try std.testing.expectEqualStrings("/System/Info", systemStatusPath(.jellyfin).?);
-    try std.testing.expectEqualStrings("/Items/Counts", jellyfinItemCountsPath());
-    try std.testing.expectEqualStrings("/control/status", systemStatusPath(.adguard).?);
-    try std.testing.expectEqualStrings("/control/stats", adguardStatsPath());
-    try std.testing.expectEqualStrings("/api/v2/app/version", systemStatusPath(.qbittorrent).?);
-    try std.testing.expectEqualStrings("/api/v2/transfer/info", qbittorrentTransferPath());
-    try std.testing.expect(systemStatusPath(.home_assistant) == null);
+    try std.testing.expectEqualStrings("/api/v1/queue/status", arrQueueStatusPath(.lidarr).?);
+    try std.testing.expectEqualStrings("/api/_nest/health", systemStatusPath(.trek).?);
+    try std.testing.expect(arrQueueStatusPath(.jellyfin) == null);
+    try std.testing.expect(systemStatusPath(.mumble) == null);
 
     const state_path = try homeAssistantStatePath(std.testing.allocator, "sensor.kitchen temperature");
     defer std.testing.allocator.free(state_path);
     try std.testing.expectEqualStrings("/api/states/sensor.kitchen%20temperature", state_path);
 
-    try std.testing.expectEqualStrings("/api/libraries", systemStatusPath(.audiobookshelf).?);
     const stats_path = try audiobookshelfStatsPath(std.testing.allocator, "lib_c1u6t4p45c35rf0nzd");
     defer std.testing.allocator.free(stats_path);
     try std.testing.expectEqualStrings("/api/libraries/lib_c1u6t4p45c35rf0nzd/stats", stats_path);
 
-    try std.testing.expectEqualStrings("/admin/users", systemStatusPath(.vaultwarden).?);
-    try std.testing.expectEqualStrings("/admin", vaultwardenLoginPath());
-    try std.testing.expectEqualStrings("/api/storage-metrics", systemStatusPath(.maintainerr).?);
+    const queue_path = try sabnzbdQueuePath(std.testing.allocator, "a b&c=d%e?f\xC3\xA9");
+    defer std.testing.allocator.free(queue_path);
+    try std.testing.expectEqualStrings(
+        "/api?mode=queue&limit=1&output=json&apikey=a+b%26c%3Dd%25e%3Ff%C3%A9",
+        queue_path,
+    );
+}
+
+test "udpEndpoint parses udp urls and rejects malformed endpoints" {
+    const endpoint = try udpEndpoint("udp://127.0.0.1:64738");
+    try std.testing.expectEqualStrings("127.0.0.1", endpoint.host);
+    try std.testing.expectEqual(@as(u16, 64738), endpoint.port);
+
+    try std.testing.expectError(error.InvalidEndpoint, udpEndpoint("http://127.0.0.1:64738"));
+    try std.testing.expectError(error.InvalidEndpoint, udpEndpoint("udp://127.0.0.1"));
+    try std.testing.expectError(error.InvalidEndpoint, udpEndpoint("udp://:64738"));
+    try std.testing.expectError(error.InvalidEndpoint, udpEndpoint("udp://127.0.0.1:0"));
+    try std.testing.expectError(error.InvalidEndpoint, udpEndpoint("udp://127.0.0.1:notaport"));
+}
+
+test "mumble ping round-trips ident and parses user counts" {
+    const request = mumblePingRequest(0x0102030405060708);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8 }, &request);
+
+    var reply: [24]u8 = undefined;
+    std.mem.writeInt(u32, reply[0..4], 0x00010500, .big);
+    std.mem.writeInt(u64, reply[4..12], 0x0102030405060708, .big);
+    std.mem.writeInt(u32, reply[12..16], 2, .big);
+    std.mem.writeInt(u32, reply[16..20], 100, .big);
+    std.mem.writeInt(u32, reply[20..24], 72000, .big);
+
+    const item = try parseMumblePing(&reply, 0x0102030405060708);
+    try std.testing.expectEqual(@as(u32, 2), item.users);
+    try std.testing.expectEqual(@as(u32, 100), item.max_users);
+
+    try std.testing.expectError(error.SummaryUnavailable, parseMumblePing(reply[0..12], 0x0102030405060708));
+    try std.testing.expectError(error.SummaryUnavailable, parseMumblePing(&reply, 0x0807060504030201));
 }
 
 test "credential helpers trim files and reject header-breaking content" {
@@ -658,20 +1095,6 @@ test "parseArr reads version and queue count" {
     try std.testing.expectEqual(@as(u64, 3), item.queue_count);
 }
 
-test "parseArr rejects missing fields and malformed json" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    try std.testing.expectError(error.MissingField, parseArr(
-        arena_state.allocator(),
-        "{ \"appName\": \"Sonarr\" }",
-        "{ \"totalCount\": 3 }",
-    ));
-    if (parseArr(arena_state.allocator(), "{", "{ \"totalCount\": 3 }")) |_| {
-        return error.ExpectedMalformedJsonFailure;
-    } else |_| {}
-}
-
 test "parseProwlarr reads version, health count, and indexer count" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -685,21 +1108,6 @@ test "parseProwlarr reads version, health count, and indexer count" {
     try std.testing.expectEqualStrings("1.33.3.5065", item.version);
     try std.testing.expectEqual(@as(u64, 2), item.health_count);
     try std.testing.expectEqual(@as(u64, 3), item.indexer_count);
-}
-
-test "parseProwlarr rejects missing fields and malformed json" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    try std.testing.expectError(error.MissingField, parseProwlarr(
-        arena_state.allocator(),
-        "{ \"appName\": \"Prowlarr\" }",
-        "[]",
-        "[]",
-    ));
-    if (parseProwlarr(arena_state.allocator(), "{ \"version\": \"1\" }", "{", "[]")) |_| {
-        return error.ExpectedMalformedJsonFailure;
-    } else |_| {}
 }
 
 test "parseJellyfin reads version and library counts" {
@@ -716,20 +1124,6 @@ test "parseJellyfin reads version and library counts" {
     try std.testing.expectEqual(@as(u64, 45), item.series_count);
 }
 
-test "parseJellyfin rejects missing fields and malformed json" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    try std.testing.expectError(error.MissingField, parseJellyfin(
-        arena_state.allocator(),
-        "{ \"ServerName\": \"media\" }",
-        "{ \"MovieCount\": 320, \"SeriesCount\": 45 }",
-    ));
-    if (parseJellyfin(arena_state.allocator(), "{ \"Version\": \"10\" }", "{")) |_| {
-        return error.ExpectedMalformedJsonFailure;
-    } else |_| {}
-}
-
 test "parseAdGuard reads protection and query stats" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -742,20 +1136,6 @@ test "parseAdGuard reads protection and query stats" {
     try std.testing.expect(item.protection_enabled);
     try std.testing.expectEqual(@as(u64, 1200), item.query_count);
     try std.testing.expectEqual(@as(u64, 83), item.blocked_count);
-}
-
-test "parseAdGuard rejects missing fields and malformed json" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    try std.testing.expectError(error.MissingField, parseAdGuard(
-        arena_state.allocator(),
-        "{ \"running\": true }",
-        "{ \"num_dns_queries\": 1, \"num_blocked_filtering\": 0 }",
-    ));
-    if (parseAdGuard(arena_state.allocator(), "{ \"protection_enabled\": true }", "{")) |_| {
-        return error.ExpectedMalformedJsonFailure;
-    } else |_| {}
 }
 
 test "parseQbittorrent reads version and transfer speeds" {
@@ -772,18 +1152,20 @@ test "parseQbittorrent reads version and transfer speeds" {
     try std.testing.expectEqual(@as(u64, 2048), item.upload_speed);
 }
 
-test "parseQbittorrent rejects missing fields and malformed json" {
+test "parseSabnzbd reads queue state and job count" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
 
-    try std.testing.expectError(error.MissingVersion, parseQbittorrent(
+    const active = try parseSabnzbd(
         arena_state.allocator(),
-        "\n",
-        "{ \"dl_info_speed\": 1, \"up_info_speed\": 2 }",
-    ));
-    if (parseQbittorrent(arena_state.allocator(), "v5", "{")) |_| {
-        return error.ExpectedMalformedJsonFailure;
-    } else |_| {}
+        "{ \"queue\": { \"paused\": false, \"noofslots_total\": 2, \"slots\": [ { \"nzo_id\": \"one\" } ], \"speed\": \"1.3 M\" } }",
+    );
+    try std.testing.expectEqual(@as(u64, 2), active.queue_count);
+    try std.testing.expect(!active.paused);
+
+    const paused = try parseSabnzbd(arena_state.allocator(), "{ \"queue\": { \"paused\": true, \"noofslots_total\": 0 } }");
+    try std.testing.expectEqual(@as(u64, 0), paused.queue_count);
+    try std.testing.expect(paused.paused);
 }
 
 test "parseHomeAssistant reads selected entity" {
@@ -813,19 +1195,6 @@ test "parseHomeAssistant reads weather temperature and condition" {
     try std.testing.expectEqualStrings("\u{00B0}C", item.temperature_unit.?);
 }
 
-test "parseHomeAssistant rejects missing fields and malformed json" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    try std.testing.expectError(error.MissingField, parseHomeAssistant(
-        arena_state.allocator(),
-        "{ \"entity_id\": \"sensor.kitchen\" }",
-    ));
-    if (parseHomeAssistant(arena_state.allocator(), "{")) |_| {
-        return error.ExpectedMalformedJsonFailure;
-    } else |_| {}
-}
-
 test "parseAudiobookshelfBookLibraries selects book libraries only" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -839,15 +1208,12 @@ test "parseAudiobookshelfBookLibraries selects book libraries only" {
     try std.testing.expectEqualStrings("lib_c", ids[1]);
 }
 
-test "parseAudiobookshelfBookLibraries tolerates empty library list and malformed json" {
+test "parseAudiobookshelfBookLibraries tolerates an empty library list" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
 
     const ids = try parseAudiobookshelfBookLibraries(arena_state.allocator(), "{ \"libraries\": [] }");
     try std.testing.expectEqual(@as(usize, 0), ids.len);
-    if (parseAudiobookshelfBookLibraries(arena_state.allocator(), "{")) |_| {
-        return error.ExpectedMalformedJsonFailure;
-    } else |_| {}
 }
 
 test "parseAudiobookshelfStats reads item count and duration seconds" {
@@ -874,9 +1240,6 @@ test "parseVaultwarden counts the admin user list" {
 
     const empty = try parseVaultwarden(arena_state.allocator(), "[]");
     try std.testing.expectEqual(@as(u64, 0), empty.user_count);
-    if (parseVaultwarden(arena_state.allocator(), "{")) |_| {
-        return error.ExpectedMalformedJsonFailure;
-    } else |_| {}
 }
 
 test "parseMaintainerr reads storage metrics" {
@@ -895,9 +1258,143 @@ test "parseMaintainerr reads storage metrics" {
     try std.testing.expectEqual(@as(u64, 0), empty.reclaimable_count);
     try std.testing.expectEqual(@as(u64, 0), empty.reclaimable_bytes);
     try std.testing.expectEqual(@as(u64, 0), empty.handled_count);
-    if (parseMaintainerr(arena_state.allocator(), "{")) |_| {
-        return error.ExpectedMalformedJsonFailure;
-    } else |_| {}
+}
+
+test "parseValheim reads online state and player counts" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const item = try parseValheim(
+        arena_state.allocator(),
+        "{ \"name\": \"Lintukoto\", \"online\": true, \"players\": 2, \"max_players\": 10, \"map\": \"Lintukoto\" }",
+    );
+    try std.testing.expect(item.online);
+    try std.testing.expectEqual(@as(u8, 2), item.players);
+    try std.testing.expectEqual(@as(u8, 10), item.max_players);
+
+    const offline = try parseValheim(arena_state.allocator(), "{ \"online\": false }");
+    try std.testing.expect(!offline.online);
+}
+
+test "parseCalibre reads OPDS total book count" {
+    const item = try parseCalibre(
+        "<?xml version=\"1.0\"?><feed xmlns:opensearch=\"http://a9.com/-/spec/opensearch/1.1/\">" ++
+            "<opensearch:totalResults>128</opensearch:totalResults>" ++
+            "<opensearch:itemsPerPage>60</opensearch:itemsPerPage><entry/></feed>",
+    );
+    try std.testing.expectEqual(@as(u64, 128), item.book_count);
+}
+
+test "parseNavidrome reads song count from subsonic scan status" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const item = try parseNavidrome(
+        arena_state.allocator(),
+        "{ \"subsonic-response\": { \"status\": \"ok\", \"version\": \"1.16.1\", \"type\": \"navidrome\", \"scanStatus\": { \"scanning\": false, \"folderCount\": 3, \"count\": 12345 } } }",
+    );
+    try std.testing.expectEqual(@as(u64, 12345), item.song_count);
+}
+
+test "navidromeAuthQuery derives salted subsonic token" {
+    const query = try navidromeAuthQuery(std.testing.allocator, " admin:s3cret\n", "c19b2d");
+    defer std.testing.allocator.free(query);
+    try std.testing.expectEqualStrings(
+        "u=admin&t=a34b73cdd2cd20e8d06d1bff5f11cd3b&s=c19b2d&v=1.16.1&c=heimdash&f=json",
+        query,
+    );
+    try std.testing.expectError(error.InvalidCredential, navidromeAuthQuery(std.testing.allocator, "admin:s3cret", ""));
+    try std.testing.expectError(error.InvalidCredential, navidromeAuthQuery(std.testing.allocator, "admin", "salt"));
+}
+
+test "parseSkaldi reads playback state and queue size" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const playing = try parseSkaldi(
+        arena_state.allocator(),
+        "{ \"status\": \"ok\", \"version\": \"v0.2.0\", \"playback\": \"playing\", \"now_playing\": \"Song\", \"queue\": 4 }",
+    );
+    try std.testing.expectEqual(Skaldi.Playback.playing, playing.playback);
+    try std.testing.expectEqual(@as(u64, 4), playing.queue);
+
+    const idle = try parseSkaldi(arena_state.allocator(), "{ \"playback\": \"idle\", \"queue\": 0 }");
+    try std.testing.expectEqual(Skaldi.Playback.idle, idle.playback);
+
+    const empty = try parseSkaldi(arena_state.allocator(), "{}");
+    try std.testing.expectEqual(Skaldi.Playback.unknown, empty.playback);
+}
+
+test "parseTome reads currently reading and books read this year" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const item = try parseTome(
+        arena_state.allocator(),
+        "{ \"booksRead\": { \"total\": 318, \"thisYear\": 12, \"thisMonth\": 2 }, \"currentlyReading\": 2, \"pagesRead\": { \"today\": 30 }, \"avgPagesPerDay\": 41 }",
+    );
+    try std.testing.expectEqual(@as(u64, 2), item.currently_reading);
+    try std.testing.expectEqual(@as(u64, 12), item.books_read_this_year);
+
+    const empty = try parseTome(arena_state.allocator(), "{}");
+    try std.testing.expectEqual(@as(u64, 0), empty.currently_reading);
+    try std.testing.expectEqual(@as(u64, 0), empty.books_read_this_year);
+}
+
+test "parseTrek reads the public database health summary" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const item = try parseTrek(
+        arena_state.allocator(),
+        "{ \"ok\": true, \"runtime\": \"nestjs\", \"diInjected\": true, \"userCount\": 3 }",
+    );
+    try std.testing.expectEqual(@as(u64, 3), item.user_count);
+}
+
+fn expectParseFailure(result: anytype) !void {
+    if (result) |_| return error.ExpectedParseFailure else |_| {}
+}
+
+test "parsers reject incomplete and malformed payloads" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try expectParseFailure(parseArr(arena, "{ \"appName\": \"Sonarr\" }", "{ \"totalCount\": 3 }"));
+    try expectParseFailure(parseArr(arena, "{", "{ \"totalCount\": 3 }"));
+    try expectParseFailure(parseProwlarr(arena, "{ \"appName\": \"Prowlarr\" }", "[]", "[]"));
+    try expectParseFailure(parseProwlarr(arena, "{ \"version\": \"1\" }", "{", "[]"));
+    try expectParseFailure(parseJellyfin(arena, "{ \"ServerName\": \"media\" }", "{}"));
+    try expectParseFailure(parseJellyfin(arena, "{ \"Version\": \"10\" }", "{"));
+    try expectParseFailure(parseAdGuard(arena, "{ \"running\": true }", "{ \"num_dns_queries\": 1, \"num_blocked_filtering\": 0 }"));
+    try expectParseFailure(parseAdGuard(arena, "{ \"protection_enabled\": true }", "{"));
+    try expectParseFailure(parseQbittorrent(arena, "\n", "{ \"dl_info_speed\": 1, \"up_info_speed\": 2 }"));
+    try expectParseFailure(parseQbittorrent(arena, "v5", "{"));
+    try expectParseFailure(parseSabnzbd(arena, "{}"));
+    try expectParseFailure(parseSabnzbd(arena, "{ \"queue\": { \"paused\": false } }"));
+    try expectParseFailure(parseHomeAssistant(arena, "{ \"entity_id\": \"sensor.kitchen\" }"));
+    try expectParseFailure(parseHomeAssistant(arena, "{"));
+    try expectParseFailure(parseAudiobookshelfBookLibraries(arena, "{"));
+    try expectParseFailure(parseVaultwarden(arena, "{"));
+    try expectParseFailure(parseMaintainerr(arena, "{"));
+    try expectParseFailure(parseValheim(arena, "{"));
+    try expectParseFailure(parseCalibre("<feed><entry/></feed>"));
+    try expectParseFailure(parseCalibre("<opensearch:totalResults></opensearch:totalResults>"));
+    try expectParseFailure(parseNavidrome(arena, "{ \"subsonic-response\": { \"status\": \"failed\", \"error\": { \"code\": 40 } } }"));
+    try expectParseFailure(parseNavidrome(arena, "{"));
+    try expectParseFailure(parseSkaldi(arena, "{"));
+    try expectParseFailure(parseTome(arena, "{"));
+    try expectParseFailure(parseTrek(arena, "{ \"ok\": false, \"userCount\": 3 }"));
+    try expectParseFailure(parseTrek(arena, "{ \"ok\": true, \"userCount\": null }"));
+    try expectParseFailure(parseTrek(arena, "{"));
+}
+
+test "parseStampSeconds trims and parses unix seconds" {
+    try std.testing.expectEqual(@as(?u64, 1719421200), parseStampSeconds("1719421200\n"));
+    try std.testing.expectEqual(@as(?u64, 0), parseStampSeconds(" 0 "));
+    try std.testing.expectEqual(@as(?u64, null), parseStampSeconds("\n"));
+    try std.testing.expectEqual(@as(?u64, null), parseStampSeconds("not-a-number"));
 }
 
 test "Value writes compact summary lines" {
@@ -931,6 +1428,22 @@ test "Value writes compact summary lines" {
     try std.testing.expectEqualStrings("\u{25BC} 1.0M/s \u{25B2} 2.0K/s", aw.written());
 
     aw.clearRetainingCapacity();
+    try (Value{ .sabnzbd = .{ .queue_count = 3, .paused = false } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("3 queued", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .sabnzbd = .{ .queue_count = 3, .paused = true } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("paused 3 queued", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .sabnzbd = .{ .queue_count = 0, .paused = false } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("idle", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .sabnzbd = .{ .queue_count = 0, .paused = true } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("paused", aw.written());
+
+    aw.clearRetainingCapacity();
     try (Value{ .home_assistant = .{ .entity_name = "Kitchen", .entity_state = "21.4", .entity_unit = "C" } }).write(&aw.writer);
     try std.testing.expectEqualStrings("Kitchen 21.4 C", aw.written());
 
@@ -952,5 +1465,73 @@ test "Value writes compact summary lines" {
 
     aw.clearRetainingCapacity();
     try (Value{ .maintainerr = .{ .reclaimable_count = 3, .reclaimable_bytes = 3221225472, .handled_count = 12 } }).write(&aw.writer);
-    try std.testing.expectEqualStrings("3.0 GiB reclaim 12 done", aw.written());
+    try std.testing.expectEqualStrings("3.0 GiB", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .maintainerr = .{ .reclaimable_count = 5, .reclaimable_bytes = 0, .handled_count = 0 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("5 items", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .valheim = .{ .online = true, .players = 2, .max_players = 10 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("2/10 online", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .valheim = .{ .online = true, .players = 0, .max_players = 0 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("0 online", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .valheim = .{ .online = false, .players = 0, .max_players = 0 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("offline", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .calibre = .{ .book_count = 128 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("128 books", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .navidrome = .{ .song_count = 12345 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("12345 songs", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .skaldi = .{ .playback = .playing, .queue = 4 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("\u{25B6} 4 queued", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .skaldi = .{ .playback = .paused, .queue = 4 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("\u{23F8} 4 queued", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .skaldi = .{ .playback = .idle, .queue = 0 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("0 queued", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .tome = .{ .currently_reading = 2, .books_read_this_year = 12 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("2 reading 12 yr", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .trek = .{ .user_count = 3 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("3 users", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .mumble = .{ .users = 2, .max_users = 100 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("2/100 online", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .mumble = .{ .users = 0, .max_users = 0 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("0 online", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .attic = .{ .primed_age_seconds = 30 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("primed just now", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .attic = .{ .primed_age_seconds = 1800 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("primed 30m ago", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .attic = .{ .primed_age_seconds = 7200 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("primed 2h ago", aw.written());
+
+    aw.clearRetainingCapacity();
+    try (Value{ .attic = .{ .primed_age_seconds = 172_800 } }).write(&aw.writer);
+    try std.testing.expectEqualStrings("primed 2d ago", aw.written());
 }

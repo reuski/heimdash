@@ -7,6 +7,7 @@ const format = @import("format.zig");
 pub const Memory = struct { total: u64, available: u64 };
 pub const Disk = struct { total: u64, free: u64 };
 pub const DiskIo = struct { read_bytes: u64, write_bytes: u64 };
+pub const DiskTemperature = struct { milli_celsius: i64 };
 pub const CpuTimes = struct { total: u64, idle: u64 };
 pub const Network = struct { rx_bytes: u64, tx_bytes: u64 };
 
@@ -64,6 +65,15 @@ pub fn temperature(io: Io) !i64 {
         if (best == null or value > best.?) best = value;
     }
     return best orelse error.TemperatureUnavailable;
+}
+
+pub fn pressure(io: Io, resource: []const u8) !u64 {
+    try requireLinux();
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/pressure/{s}", .{resource}) catch return error.NameTooLong;
+    var buf: [256]u8 = undefined;
+    const text = try readSmall(io, path, &buf);
+    return parsePressure(text) orelse error.PressureUnavailable;
 }
 
 pub fn defaultInterface(io: Io, buf: []u8) ![]const u8 {
@@ -130,6 +140,38 @@ pub fn diskIo(io: Io, path: []const u8) !DiskIo {
     return parseDiskstats(text, stx.dev_major, stx.dev_minor) orelse error.DiskIoUnavailable;
 }
 
+pub fn diskTemperature(io: Io, path: []const u8) !DiskTemperature {
+    try requireLinux();
+    const linux = std.os.linux;
+    var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+    if (path.len >= path_buf.len) return error.NameTooLong;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+
+    var stx: linux.Statx = undefined;
+    const mask: linux.STATX = @bitCast(@as(u32, 0));
+    switch (linux.errno(linux.statx(linux.AT.FDCWD, @ptrCast(&path_buf), 0, mask, &stx))) {
+        .SUCCESS => {},
+        else => return error.DiskTemperatureUnavailable,
+    }
+
+    var hw: usize = 0;
+    while (hw < 8) : (hw += 1) {
+        var temp_path_buf: [160]u8 = undefined;
+        const temp_path = std.fmt.bufPrint(
+            &temp_path_buf,
+            "/sys/dev/block/{d}:{d}/../device/hwmon{d}/temp1_input",
+            .{ stx.dev_major, stx.dev_minor, hw },
+        ) catch unreachable;
+        var value_buf: [64]u8 = undefined;
+        const text = readSmall(io, temp_path, &value_buf) catch continue;
+        const milli = parseTemperature(text) orelse continue;
+        if (milli < -100_000 or milli > 200_000) continue;
+        return .{ .milli_celsius = milli };
+    }
+    return error.DiskTemperatureUnavailable;
+}
+
 fn requireLinux() !void {
     if (builtin.os.tag != .linux) return error.UnsupportedHost;
 }
@@ -138,6 +180,16 @@ pub fn parseTemperature(text: []const u8) ?i64 {
     const value = std.mem.trim(u8, text, " \t\r\n");
     if (value.len == 0) return null;
     return std.fmt.parseInt(i64, value, 10) catch null;
+}
+
+pub fn parsePressure(text: []const u8) ?u64 {
+    const marker = "some avg10=";
+    const idx = std.mem.indexOf(u8, text, marker) orelse return null;
+    const rest = text[idx + marker.len ..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    const whole = std.fmt.parseInt(u64, rest[0..dot], 10) catch return null;
+    if (dot + 1 >= rest.len or !std.ascii.isDigit(rest[dot + 1])) return null;
+    return whole * 10 + (rest[dot + 1] - '0');
 }
 
 pub fn parseCpuTimes(text: []const u8) ?CpuTimes {
@@ -247,6 +299,18 @@ test "parseTemperature trims thermal zone values" {
     try std.testing.expectEqual(@as(?i64, 42123), parseTemperature("42123\n"));
     try std.testing.expectEqual(@as(?i64, -5000), parseTemperature(" -5000 "));
     try std.testing.expectEqual(@as(?i64, null), parseTemperature("\n"));
+}
+
+test "parsePressure reads the some avg10 stall percent as deci-percent" {
+    const text =
+        \\some avg10=1.23 avg60=0.80 avg300=0.40 total=123456
+        \\full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+    ;
+    try std.testing.expectEqual(@as(?u64, 12), parsePressure(text));
+    try std.testing.expectEqual(@as(?u64, 0), parsePressure("some avg10=0.00 avg60=0.00"));
+    try std.testing.expectEqual(@as(?u64, 995), parsePressure("some avg10=99.50 total=1"));
+    try std.testing.expectEqual(@as(?u64, null), parsePressure("full avg10=0.00"));
+    try std.testing.expectEqual(@as(?u64, null), parsePressure("some avg10=x"));
 }
 
 test "parseCpuTimes totals jiffies and counts idle plus iowait" {
