@@ -26,7 +26,7 @@ nix fmt
 
 The daily `Update dependencies` workflow refreshes `flake.lock` and the embedded Datastar bundle in one rolling PR. Enable squash merges and auto-merge, and require the GitHub Actions `check` status on the default branch with branches up to date before merging.
 
-Install a GitHub App on this repository only, with repository **Contents** and **Pull requests** set to **Read and write**. Do not add it to the ruleset bypass list. Set the Actions variable `DEPENDENCY_APP_CLIENT_ID` to the app's client ID and the Actions secret `DEPENDENCY_APP_PRIVATE_KEY` to its PEM private key. The app token lets the PR trigger CI without manual approval.
+For unattended updates, create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) scoped to this repository only, with **Contents** and **Pull requests** set to **Read and write**. Store it as the Actions secret `DEPENDENCY_UPDATE_TOKEN` (`gh secret set DEPENDENCY_UPDATE_TOKEN`). The updater uses it only to create or update the PR; the built-in token requests auto-merge. Without the secret, click **Approve workflows to run** on each update so CI can start.
 
 To check the setup, run `gh workflow run update-lock.yml --ref main` when an update is available. The PR should squash-merge only after `check` passes.
 

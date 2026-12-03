@@ -10,7 +10,8 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
 
 jobs:
   update:
@@ -30,20 +31,11 @@ jobs:
             https://cdn.jsdelivr.net/gh/starfederation/datastar@latest/bundles/datastar.js \
             --output assets/datastar.js
 
-      - name: Create GitHub App token
-        id: app
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.DEPENDENCY_APP_CLIENT_ID }}
-          private-key: ${{ secrets.DEPENDENCY_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-
       - name: Create PR
         id: pr
         uses: peter-evans/create-pull-request@v8
         with:
-          token: ${{ steps.app.outputs.token }}
+          token: ${{ secrets.DEPENDENCY_UPDATE_TOKEN || github.token }}
           add-paths: |
             flake.lock
             assets/datastar.js
@@ -57,6 +49,6 @@ jobs:
       - name: Auto-merge
         if: steps.pr.outputs.pull-request-number
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.pr.outputs.pull-request-number }}
         run: gh pr merge --squash --auto "$PR_NUMBER"
