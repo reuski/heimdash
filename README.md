@@ -22,6 +22,14 @@ nix build .#default
 nix fmt
 ```
 
+## Dependency Updates
+
+The daily `Update dependencies` workflow refreshes `flake.lock` and the embedded Datastar bundle in one rolling PR. Enable squash merges and auto-merge, and require the GitHub Actions `check` status on the default branch with branches up to date before merging.
+
+Install a GitHub App on this repository only, with repository **Contents** and **Pull requests** set to **Read and write**. Do not add it to the ruleset bypass list. Set the Actions variable `DEPENDENCY_APP_CLIENT_ID` to the app's client ID and the Actions secret `DEPENDENCY_APP_PRIVATE_KEY` to its PEM private key. The app token lets the PR trigger CI without manual approval.
+
+To check the setup, run `gh workflow run update-lock.yml --ref main` when an update is available. The PR should squash-merge only after `check` passes.
+
 ## Config
 
 ```json
