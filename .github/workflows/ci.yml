@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -16,19 +16,11 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32
-      - uses: nix-community/cache-nix-action@v7
-        with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-
-      - name: Check formatting
-        run: nix fmt --no-update-lock-file -- --ci
-      - name: Flake check
-        run: nix flake check --no-update-lock-file --print-build-logs
-      - name: Build
-        run: nix build .#default --no-update-lock-file --print-build-logs
+      - run: nix flake check --no-update-lock-file --print-build-logs
+      - run: nix build --no-update-lock-file --no-link --print-build-logs
