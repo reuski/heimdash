@@ -62,10 +62,9 @@ jobs:
             cp "$file" "$GITHUB_WORKSPACE/$file"
           done
       - name: Create or update pull request
-        id: pr
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03
         with:
-          token: ${{ secrets.DEPS_TOKEN || github.token }}
+          token: ${{ secrets.DEPS_TOKEN || secrets.DEPENDENCY_UPDATE_TOKEN || github.token }}
           branch: chore/update-lock
           delete-branch: true
           title: "chore: update dependencies"
@@ -73,18 +72,3 @@ jobs:
           add-paths: |
             flake.lock
             assets/datastar.js
-      - name: Enable squash auto-merge
-        if: vars.DEPS_AUTO_MERGE == 'true' && steps.pr.outputs.pull-request-operation == 'created'
-        env:
-          GH_TOKEN: ${{ secrets.DEPS_TOKEN }}
-          PR: ${{ steps.pr.outputs.pull-request-number }}
-          HEAD_SHA: ${{ steps.pr.outputs.pull-request-head-sha }}
-          QUERY: |
-            mutation($id: ID!, $head: GitObjectID!) {
-              enablePullRequestAutoMerge(input: {pullRequestId: $id, expectedHeadOid: $head, mergeMethod: SQUASH}) {
-                clientMutationId
-              }
-            }
-        run: |
-          id=$(gh pr view "$PR" --json id --jq .id)
-          gh api graphql -f id="$id" -f head="$HEAD_SHA" -f query="$QUERY"
