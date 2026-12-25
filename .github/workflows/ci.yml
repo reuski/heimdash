@@ -18,9 +18,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - name: Check out repository
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@v32
-      - run: nix flake check --no-update-lock-file --print-build-logs
-      - run: nix build --no-update-lock-file --no-link --print-build-logs
+      - name: Set up Nix
+        uses: cachix/install-nix-action@v32
+      - name: Check flake
+        run: nix flake check --no-update-lock-file --print-build-logs
+      - name: Build package
+        run: nix build --no-update-lock-file --no-link --print-build-logs

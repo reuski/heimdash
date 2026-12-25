@@ -17,16 +17,55 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - name: Check out repository
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@v32
-      - run: nix flake update
-      - run: curl -fsSL https://cdn.jsdelivr.net/gh/starfederation/datastar@latest/bundles/datastar.js -o assets/datastar.js
-      - id: pr
+      - name: Set up Nix
+        uses: cachix/install-nix-action@v32
+      - name: Update flake inputs
+        run: nix flake update
+      - name: Update Datastar
+        run: curl -fsSL --retry 3 https://cdn.jsdelivr.net/gh/starfederation/datastar@latest/bundles/datastar.js -o assets/datastar.js
+      - name: Save updated files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: updates
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            flake.lock
+            assets/datastar.js
+
+  publish:
+    needs: update
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Restore updated files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: updates
+          path: ${{ runner.temp }}/updates
+      - name: Apply updated files
+        working-directory: ${{ runner.temp }}/updates
+        run: |
+          for file in flake.lock assets/datastar.js; do
+            [[ -f "$file" && ! -L "$file" ]]
+            cp "$file" "$GITHUB_WORKSPACE/$file"
+          done
+      - name: Create or update pull request
+        id: pr
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03
         with:
-          token: ${{ secrets.DEPENDENCY_UPDATE_TOKEN }}
+          token: ${{ secrets.DEPS_TOKEN || github.token }}
           branch: chore/update-lock
           delete-branch: true
           title: "chore: update dependencies"
@@ -34,9 +73,10 @@ jobs:
           add-paths: |
             flake.lock
             assets/datastar.js
-      - if: vars.AUTO_MERGE_DEPENDENCIES == 'true' && steps.pr.outputs.pull-request-operation == 'created'
+      - name: Enable squash auto-merge
+        if: vars.DEPS_AUTO_MERGE == 'true' && steps.pr.outputs.pull-request-operation == 'created'
         env:
-          GH_TOKEN: ${{ secrets.DEPENDENCY_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.DEPS_TOKEN }}
           PR: ${{ steps.pr.outputs.pull-request-number }}
           HEAD_SHA: ${{ steps.pr.outputs.pull-request-head-sha }}
           QUERY: |

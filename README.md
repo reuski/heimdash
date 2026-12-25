@@ -24,7 +24,7 @@ nix fmt
 
 ## Dependency Updates
 
-The daily `Update dependencies` workflow refreshes `flake.lock` and the embedded Datastar bundle in one rolling PR. Set `DEPENDENCY_UPDATE_TOKEN` to a repository-scoped token with Contents and Pull requests read/write. Require `check` on the default branch. To enable unattended merges, enable squash and auto-merge, then set the repository variable `AUTO_MERGE_DEPENDENCIES` to `true`.
+The daily `Update dependencies` workflow refreshes `flake.lock` and the embedded Datastar bundle in one rolling PR. Allow GitHub Actions to create pull requests. Approve the bot's workflow runs, review the bundle and require `check` before merging. An optional repository-scoped `DEPS_TOKEN` with Contents and Pull requests read/write triggers CI without a prompt.
 
 ## Config
 
