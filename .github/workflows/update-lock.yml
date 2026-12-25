@@ -65,7 +65,7 @@ jobs:
         id: pr
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03
         with:
-          token: ${{ secrets.DEPS_TOKEN || secrets.DEPENDENCY_UPDATE_TOKEN || github.token }}
+          token: ${{ secrets.DEPS_TOKEN || github.token }}
           branch: chore/update-lock
           delete-branch: true
           title: "chore: update dependencies"
