@@ -24,7 +24,7 @@ nix fmt
 
 ## Dependency Updates
 
-The daily `Update dependencies` workflow refreshes `flake.lock` and the embedded Datastar bundle in one rolling PR. Review the changes and approve the bot’s CI run on GitHub. The PR merges automatically once `check` passes.
+The daily `Update dependencies` workflow refreshes `flake.lock` and the embedded Datastar bundle in one rolling PR. The updater starts the PR’s CI run, and the PR merges automatically once `check` passes.
 
 ## Config
 

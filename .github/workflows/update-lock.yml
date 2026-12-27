@@ -42,6 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: write
       contents: write
       pull-requests: write
     steps:
@@ -72,6 +73,28 @@ jobs:
           add-paths: |
             flake.lock
             assets/datastar.js
+      - name: Start CI for this dependency PR
+        if: steps.pr.outputs.pull-request-operation == 'created' || steps.pr.outputs.pull-request-operation == 'updated'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+          SHA: ${{ steps.pr.outputs.pull-request-head-sha }}
+        run: |
+          actions="repos/$GITHUB_REPOSITORY/actions"
+          for delay in 1 2 4 8 16; do
+            sleep "$delay"
+            run=$(gh api "$actions/workflows/ci.yml/runs?event=pull_request&head_sha=$SHA" |
+              jq -r --arg repo "$GITHUB_REPOSITORY" --argjson pr "$PR" '
+                .workflow_runs[] | select(.actor.login == "github-actions[bot]" and
+                  .head_repository.full_name == $repo and .head_branch == "chore/update-lock" and
+                  .pull_requests[0].number == $pr and .pull_requests[0].base.ref == "main")
+                | if .conclusion == "action_required" then .id else "started" end')
+            [[ -n "$run" ]] || continue
+            [[ "$run" == started ]] || gh api --method POST "$actions/runs/$run/approve"
+            exit 0
+          done
+          echo "No CI run found for PR $PR at $SHA" >&2
+          exit 1
       - name: Request squash auto-merge
         if: github.ref_protected && steps.pr.outputs.pull-request-operation == 'created'
         env:
