@@ -3,123 +3,60 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>□ SCN // HEIMDASH</title>
+    <title>Heimdash</title>
     <link
       rel="icon"
-      type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ff9d42' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 17a10 10 0 0 0-20 0'/%3E%3Cpath d='M6 17a6 6 0 0 1 12 0'/%3E%3Cpath d='M10 17a2 2 0 0 1 4 0'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23ffac55' stroke-width='2' d='m1 3 5 5-5 5m7 0h7'/%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="/style.css" />
     <script type="module" src="/datastar.js"></script>
   </head>
-  <body>
+  <body data-init="@get('/stream', {retry: 'always', retryMaxCount: Infinity})">
     <main>
-      <div class="terminal">
-        <div class="frame-title">HEIMDASH</div>
-
-        <div class="titlebar">
-          <time id="clock" aria-live="off">
-            <span class="clock-date"></span><span class="clock-sep">//</span
-            ><span class="clock-time"></span>
-          </time>
-          <span class="live"><i class="dot"></i>LIVE</span>
-        </div>
-
-        <div class="screen">
-          <header id="hostline">
-            <h1>heimdash</h1>
-            <span id="uptime"></span>
-          </header>
-
-          <div class="dashboard-grid">
-            <section id="metrics">
-              <h2>Disks</h2>
-              <ul id="disks"></ul>
-            </section>
-
-            <section class="service-panel">
-              <h2>Services</h2>
-              <ul id="services"></ul>
-            </section>
-          </div>
-        </div>
-      </div>
+      <header>
+        <h1>heimdash</h1>
+        <span id="uptime"></span>
+        <span id="status" role="status">Static snapshot</span>
+      </header>
+      <section id="metrics"></section>
+      <nav aria-label="Services">
+        <ul id="services"></ul>
+      </nav>
     </main>
 
     <script type="module">
-      const clock = document.getElementById("clock");
-      const clockDate = clock.querySelector(".clock-date");
-      const clockTime = clock.querySelector(".clock-time");
+      const status = document.getElementById("status");
       const services = document.getElementById("services");
-      const dateFormat = new Intl.DateTimeFormat("en-GB", {
-        day: "2-digit",
-        month: "short",
-        year: "numeric",
-      });
-      const timeFormat = new Intl.DateTimeFormat("en-GB", {
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-        hourCycle: "h23",
-      });
+      const hostname = document.querySelector("h1").textContent;
 
-      const setTitle = (status) => {
-        document.title = `${status} // HEIMDASH`;
-      };
-
-      const syncClock = () => {
-        const now = new Date();
-        clock.dateTime = now.toISOString();
-        clockDate.textContent = dateFormat.format(now).toUpperCase();
-        clockTime.textContent = timeFormat.format(now);
-        setTimeout(syncClock, 1000 - (Date.now() % 1000));
-      };
-
-      let faultTimer;
-      let faultCount = 0;
-      let faultLit = false;
-
-      const renderFault = () => {
-        setTitle(`${faultLit ? "■" : "□"} ERR ${faultCount}`);
-        faultLit = !faultLit;
-      };
-
-      const stopFault = () => {
-        clearInterval(faultTimer);
-        faultTimer = undefined;
-        faultCount = 0;
-      };
-
-      const syncTitle = () => {
-        const down = services.querySelectorAll(".is-down").length;
-        if (down) {
-          if (down !== faultCount) {
-            faultCount = down;
-            faultLit = true;
-            renderFault();
-          }
-          if (!faultTimer) faultTimer = setInterval(renderFault, 900);
-          return;
+      function report(state, message) {
+        status.className = state;
+        if (status.textContent !== message) {
+          status.textContent = message;
+          document.title = `${hostname} / ${message} / Heimdash`;
         }
+      }
 
-        stopFault();
-        setTitle(
-          !services.children.length || services.querySelector(".is-checking")
-            ? "□ SCN"
-            : "■ RDY",
-        );
-      };
+      function summarize() {
+        const total = services.childElementCount;
+        if (!total) return report("", "No services");
+        const up = services.querySelectorAll(".is-up").length;
+        report(up === total ? "online" : "fault", `${up}/${total} online`);
+      }
 
-      syncClock();
-      syncTitle();
-      new MutationObserver(syncTitle).observe(services, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["class"],
+      let expiry;
+      document.addEventListener("datastar-fetch", ({ detail }) => {
+        clearTimeout(expiry);
+        const { type, argsRaw } = detail;
+        if (type !== "started" && type !== "datastar-patch-elements") {
+          return report("offline", "Updates offline");
+        }
+        if (type === "started" || status.matches(".offline, .stale")) {
+          report("checking", "Checking");
+        }
+        if (argsRaw?.elements?.includes(`id="${services.id}"`)) summarize();
+        expiry = setTimeout(() => report("stale", "Updates stale"), 60000);
       });
     </script>
-
-    <div hidden data-init="@get('/stream')"></div>
   </body>
 </html>

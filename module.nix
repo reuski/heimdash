@@ -8,23 +8,23 @@ self:
 let
   cfg = config.services.heimdash;
 
-  percentType = lib.types.ints.between 0 100;
+  thresholdOptions = warn: critical: {
+    warn = lib.mkOption {
+      type = lib.types.ints.between 0 100;
+      default = warn;
+      description = "Warning threshold.";
+    };
+    critical = lib.mkOption {
+      type = lib.types.ints.between 0 100;
+      default = critical;
+      description = "Critical threshold.";
+    };
+  };
 
   thresholdType =
-    defaultWarn: defaultCritical:
+    warn: critical:
     lib.types.submodule {
-      options = {
-        warn = lib.mkOption {
-          type = percentType;
-          default = defaultWarn;
-          description = "Warning threshold percent.";
-        };
-        critical = lib.mkOption {
-          type = percentType;
-          default = defaultCritical;
-          description = "Critical threshold percent.";
-        };
-      };
+      options = thresholdOptions warn critical;
     };
 
   diskThresholdType = lib.types.submodule {
@@ -33,17 +33,8 @@ let
         type = lib.types.str;
         description = "Mount point this threshold overrides.";
       };
-      warn = lib.mkOption {
-        type = percentType;
-        default = 80;
-        description = "Warning threshold percent.";
-      };
-      critical = lib.mkOption {
-        type = percentType;
-        default = 90;
-        description = "Critical threshold percent.";
-      };
-    };
+    }
+    // thresholdOptions 80 90;
   };
 
   serviceNames = map (service: service.name) cfg.services;
@@ -52,7 +43,14 @@ let
   referencedCredentialNames = lib.filter (name: name != null) (
     map (service: service.credential) cfg.services
   );
-  credentialNameIsSafe = name: name != "" && builtins.match ".*[/:].*" name == null;
+  credentialNameIsSafe =
+    name:
+    !builtins.elem name [
+      ""
+      "."
+      ".."
+    ]
+    && builtins.match ".*[/:].*" name == null;
   serviceEntityIsSet = service: service.entity == null || service.entity != "";
   networkInterfaceIsSet = cfg.networkInterface == null || cfg.networkInterface != "";
   referencedCredentialsExist = lib.all (
@@ -60,15 +58,10 @@ let
   ) referencedCredentialNames;
   credentialNamesAreSafe = lib.all credentialNameIsSafe credentialNames;
   credentialPathsAreSet = lib.all (name: cfg.credentials.${name}.path != "") credentialNames;
-  thresholdIsOrdered = threshold: threshold.warn < threshold.critical;
   thresholdsAreOrdered =
     cfg.thresholds == null
-    || (
-      thresholdIsOrdered cfg.thresholds.cpu
-      && thresholdIsOrdered cfg.thresholds.memory
-      && thresholdIsOrdered cfg.thresholds.disk
-      && lib.all thresholdIsOrdered cfg.thresholds.disks
-      && thresholdIsOrdered cfg.thresholds.temperature
+    || lib.all (t: t.warn < t.critical) (
+      cfg.thresholds.disks ++ lib.attrValues (removeAttrs cfg.thresholds [ "disks" ])
     );
 
   configFile = (pkgs.formats.json { }).generate "heimdash.json" (
@@ -214,6 +207,16 @@ in
               default = { };
               description = "Temperature health thresholds in Celsius.";
             };
+            disk_temperature = lib.mkOption {
+              type = thresholdType 70 80;
+              default = { };
+              description = "Disk temperature thresholds in Celsius.";
+            };
+            pressure = lib.mkOption {
+              type = thresholdType 25 50;
+              default = { };
+              description = "CPU, memory and I/O pressure thresholds in percent.";
+            };
           };
         }
       );
@@ -236,10 +239,8 @@ in
         };
       };
       description = ''
-        Optional metric health thresholds in percent. Keys: cpu, memory, disk,
-        disks (per-mount overrides), and temperature in Celsius. Omitted fields
-        use built-in defaults (cpu 75/90, memory 80/90, disk 80/90,
-        temperature 75/85).
+        Optional warning and critical thresholds in percent or degrees Celsius.
+        Per-mount overrides in disks take precedence over disk.
       '';
     };
 
@@ -295,7 +296,7 @@ in
       }
       {
         assertion = credentialNamesAreSafe;
-        message = "services.heimdash.credentials names must be non-empty and must not contain '/' or ':'.";
+        message = "services.heimdash.credentials names must be valid file names without '/' or ':'.";
       }
       {
         assertion = referencedCredentialsExist;

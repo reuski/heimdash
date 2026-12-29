@@ -19,6 +19,11 @@ const Usage = struct { total: u64, free: u64 };
 const Cpu = struct { util: u64, load: f64 };
 const Net = struct { rx_rate: u64, tx_rate: u64, link_speed: ?u64 };
 const Psi = struct { cpu: u64, memory: u64, io: u64 };
+const DiskSample = struct {
+    usage: ?Usage = null,
+    temperature: ?host.DiskTemperature = null,
+    io_rate: ?u64 = null,
+};
 
 const network_unknown_detail = format.download_marker ++ " --/s " ++ format.upload_marker ++ " --/s";
 
@@ -27,9 +32,10 @@ pub const Sampler = struct {
     cfg: Config,
     mutex: Io.Mutex = .init,
     histories: []History,
-    disks: []?Usage,
-    disk_io: []?TimedDiskIo = &.{},
-    disk_temperatures: []?host.DiskTemperature = &.{},
+    disks: []DiskSample,
+    pending_disks: []DiskSample,
+    disk_io: []?TimedDiskIo,
+    uptime_seconds: u64 = 0,
     cpu: ?Cpu = null,
     memory: ?Usage = null,
     temperature: ?i64 = null,
@@ -43,25 +49,25 @@ pub const Sampler = struct {
     const temperature_index = 2;
     const network_index = 3;
     const psi_index = 4;
-    const disk_start_index = 5;
-    const system_row_count = 5;
+    const disk_start_index = psi_index + 1;
 
     pub fn init(allocator: std.mem.Allocator, cfg: Config) !Sampler {
         const histories = try allocator.alloc(History, disk_start_index + cfg.mounts.len);
-        for (histories) |*history| history.* = .{};
-        const disks = try allocator.alloc(?Usage, cfg.mounts.len);
-        @memset(disks, null);
+        errdefer allocator.free(histories);
+        @memset(histories, .{});
+        const disks = try allocator.alloc(DiskSample, cfg.mounts.len);
+        errdefer allocator.free(disks);
+        @memset(disks, .{});
         const disk_io = try allocator.alloc(?TimedDiskIo, cfg.mounts.len);
+        errdefer allocator.free(disk_io);
         @memset(disk_io, null);
-        const disk_temperatures = try allocator.alloc(?host.DiskTemperature, cfg.mounts.len);
-        @memset(disk_temperatures, null);
         return .{
             .allocator = allocator,
             .cfg = cfg,
             .histories = histories,
             .disks = disks,
             .disk_io = disk_io,
-            .disk_temperatures = disk_temperatures,
+            .pending_disks = try allocator.alloc(DiskSample, cfg.mounts.len),
         };
     }
 
@@ -69,7 +75,7 @@ pub const Sampler = struct {
         self.allocator.free(self.histories);
         self.allocator.free(self.disks);
         self.allocator.free(self.disk_io);
-        self.allocator.free(self.disk_temperatures);
+        self.allocator.free(self.pending_disks);
     }
 
     pub fn run(self: *Sampler, io: Io) void {
@@ -81,26 +87,37 @@ pub const Sampler = struct {
     }
 
     fn tick(self: *Sampler, io: Io) void {
+        const now = Io.Timestamp.now(io, .awake);
+        const uptime = host.uptime(io) catch 0;
+        const cpu = self.sampleCpu(io);
+        const memory = memoryUsage(io) catch null;
+        const temperature = host.temperature(io) catch null;
+        const network = self.sampleNetwork(io, now);
+        const psi = samplePressure(io);
+        for (self.cfg.mounts, self.pending_disks, 0..) |mount, *disk, i| {
+            disk.* = .{
+                .usage = diskUsage(mount) catch null,
+                .temperature = host.diskTemperature(io, mount) catch null,
+                .io_rate = self.diskIoSample(io, mount, i, now),
+            };
+        }
+
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const now = Io.Timestamp.now(io, .awake);
+        self.uptime_seconds = uptime;
+        self.cpu = cpu;
+        self.memory = memory;
+        self.temperature = temperature;
+        self.network = network;
+        self.psi = psi;
+        std.mem.swap([]DiskSample, &self.disks, &self.pending_disks);
 
-        self.cpu = self.sampleCpu(io);
-        self.memory = memoryUsage(io) catch null;
-        self.temperature = host.temperature(io) catch null;
-        self.network = self.sampleNetwork(io, now);
-        self.psi = samplePressure(io);
-
-        self.histories[cpu_index].push(if (self.cpu) |cpu| cpu.util else null);
-        self.histories[memory_index].push(usagePercent(self.memory));
-        self.histories[temperature_index].push(if (self.temperature) |milli| metric.scaledPercent(temperatureCelsius(milli), self.cfg.thresholds.temperature.critical) else null);
-        self.histories[network_index].push(if (self.network) |net| net.rx_rate else null);
-        self.histories[psi_index].push(if (self.psi) |psi| psiPeak(psi) / 10 else null);
-        for (self.cfg.mounts, 0..) |mount, i| {
-            self.disks[i] = diskUsage(mount) catch null;
-            self.disk_temperatures[i] = host.diskTemperature(io, mount) catch null;
-            self.histories[disk_start_index + i].push(self.diskIoSample(io, mount, i, now));
-        }
+        self.histories[cpu_index].push(if (cpu) |value| value.util else null);
+        self.histories[memory_index].push(usagePercent(memory));
+        self.histories[temperature_index].push(if (temperature) |milli| metric.scaledPercent(temperatureCelsius(milli), self.cfg.thresholds.temperature.critical) else null);
+        self.histories[network_index].push(if (network) |net| net.rx_rate else null);
+        self.histories[psi_index].push(if (psi) |value| psiPeak(value) / 10 else null);
+        for (self.disks, self.histories[disk_start_index..]) |disk, *history| history.push(disk.io_rate);
     }
 
     fn diskIoSample(self: *Sampler, io: Io, mount: []const u8, index: usize, now: Io.Timestamp) ?u64 {
@@ -112,7 +129,7 @@ pub const Sampler = struct {
         defer self.disk_io[index] = .{ .counters = current, .timestamp = now };
         const previous = self.disk_io[index] orelse return 0;
         const elapsed_ns = previous.timestamp.durationTo(now).toNanoseconds();
-        return metric.ratePerSecond(previous.counters.read_bytes, current.read_bytes, elapsed_ns) +
+        return metric.ratePerSecond(previous.counters.read_bytes, current.read_bytes, elapsed_ns) +|
             metric.ratePerSecond(previous.counters.write_bytes, current.write_bytes, elapsed_ns);
     }
 
@@ -125,23 +142,19 @@ pub const Sampler = struct {
     fn cpuUtilRate(self: *Sampler, current: host.CpuTimes) u64 {
         defer self.last_cpu = current;
         const previous = self.last_cpu orelse return 0;
-        const total_delta = current.total -| previous.total;
-        if (total_delta == 0) return 0;
-        const idle_delta = current.idle -| previous.idle;
-        const busy = total_delta - idle_delta;
-        return @min(100, busy * 100 / total_delta);
+        return metric.usedPercent(current.total -| previous.total, current.idle -| previous.idle) orelse 0;
     }
 
     pub fn snapshot(self: *Sampler, arena: std.mem.Allocator, io: Io) !metric.Snapshot {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        const system_rows = try arena.alloc(metric.Row, system_row_count);
-        system_rows[0] = try self.cpuRow(arena);
-        system_rows[1] = try self.memoryRow(arena);
-        system_rows[2] = try self.temperatureRow(arena);
-        system_rows[3] = try self.networkRow(arena);
-        system_rows[4] = try self.psiRow(arena);
+        const system_rows = try arena.alloc(metric.Row, disk_start_index);
+        system_rows[cpu_index] = try self.cpuRow(arena);
+        system_rows[memory_index] = try self.memoryRow(arena);
+        system_rows[temperature_index] = try self.temperatureRow(arena);
+        system_rows[network_index] = try self.networkRow(arena);
+        system_rows[psi_index] = try self.psiRow(arena);
 
         const disks = try arena.alloc(metric.Row, self.cfg.mounts.len);
         for (self.cfg.mounts, 0..) |mount, i| disks[i] = try self.storageRow(arena, mount, i);
@@ -149,7 +162,7 @@ pub const Sampler = struct {
         const sections = try arena.alloc(metric.Section, 2);
         sections[0] = .{ .id = "system", .title = "System", .rows = system_rows };
         sections[1] = .{ .id = "disks", .title = "Disks", .rows = disks };
-        return .{ .sections = sections };
+        return .{ .sections = sections, .uptime_seconds = self.uptime_seconds };
     }
 
     fn cpuRow(self: *Sampler, arena: std.mem.Allocator) !metric.Row {
@@ -158,7 +171,7 @@ pub const Sampler = struct {
         return .{
             .label = "CPU",
             .percent = cpu.util,
-            .detail = try std.fmt.allocPrint(arena, "load {d:.2}", .{cpu.load}),
+            .detail = try arena.print("{d}% load {d:.2}", .{ cpu.util, cpu.load }),
             .state = health.classify(cpu.util, self.cfg.thresholds.cpu),
             .history = history,
         };
@@ -171,7 +184,7 @@ pub const Sampler = struct {
 
     fn temperatureRow(self: *Sampler, arena: std.mem.Allocator) !metric.Row {
         const history = try self.histories[temperature_index].snapshot(arena);
-        const milli = self.temperature orelse return unknownRow("THERM", "-- C", history);
+        const milli = self.temperature orelse return unknownRow("THERM", "-- °C", history);
         const celsius: u64 = temperatureCelsius(milli);
         var buf: [32]u8 = undefined;
         return .{
@@ -192,20 +205,15 @@ pub const Sampler = struct {
             .state = .unknown,
             .history = history,
         };
-        var down_buf: [24]u8 = undefined;
-        var up_buf: [24]u8 = undefined;
+        var detail: Io.Writer.Allocating = .init(arena);
+        try format.transferSpeeds(&detail.writer, net.rx_rate, net.tx_rate);
         const segments = try arena.alloc(metric.Segment, 2);
         segments[0] = .{ .signal = .down, .percent = networkPercent(net.rx_rate, net.link_speed) };
         segments[1] = .{ .signal = .up, .percent = networkPercent(net.tx_rate, net.link_speed) };
         return .{
             .label = "NET I/O",
             .percent = null,
-            .detail = try std.fmt.allocPrint(arena, "{s} {s} {s} {s}", .{
-                format.download_marker,
-                format.compactBytesPerSecond(&down_buf, net.rx_rate),
-                format.upload_marker,
-                format.compactBytesPerSecond(&up_buf, net.tx_rate),
-            }),
+            .detail = detail.written(),
             .state = .ok,
             .history = history,
             .segments = segments,
@@ -219,7 +227,7 @@ pub const Sampler = struct {
         return .{
             .label = "PSI",
             .percent = peak / 10,
-            .detail = try std.fmt.allocPrint(arena, "cpu {d}.{d} mem {d}.{d} io {d}.{d}", .{
+            .detail = try arena.print("cpu {d}.{d} mem {d}.{d} io {d}.{d}", .{
                 psi.cpu / 10,
                 psi.cpu % 10,
                 psi.memory / 10,
@@ -237,8 +245,8 @@ pub const Sampler = struct {
         return diskRow(
             arena,
             mount,
-            self.disks[i],
-            self.disk_temperatures[i],
+            self.disks[i].usage,
+            self.disks[i].temperature,
             health.diskThresholdFor(self.cfg.thresholds, mount),
             self.cfg.thresholds.disk_temperature,
             history,
@@ -292,7 +300,7 @@ fn diskRow(
     const temp = temperature orelse return row;
     const celsius = temperatureCelsius(temp.milli_celsius);
     var buf: [32]u8 = undefined;
-    row.detail = try std.fmt.allocPrint(arena, "{s} {s}", .{ row.detail, format.milliCelsius(&buf, temp.milli_celsius) });
+    row.detail = try arena.print("{s} {s}", .{ row.detail, format.milliCelsius(&buf, temp.milli_celsius) });
     row.state = health.worst(row.state, health.classify(celsius, temperature_thresholds));
     return row;
 }
@@ -310,7 +318,7 @@ fn usageRow(
     return .{
         .label = label,
         .percent = pct,
-        .detail = try std.fmt.allocPrint(arena, "{s} free", .{format.bytes(&buf, value.free)}),
+        .detail = try arena.print("{s} free", .{format.bytes(&buf, value.free)}),
         .state = health.classify(pct, thresholds),
         .history = history,
     };
@@ -409,7 +417,7 @@ test "diskRow folds usage and composite temperature into one row" {
     const cool = try diskRow(arena, "/srv", .{ .total = 100 * gib, .free = 58 * gib }, .{ .milli_celsius = 41_200 }, usage_thresholds, temp_thresholds, &.{});
     try std.testing.expectEqualStrings("/srv", cool.label);
     try std.testing.expectEqual(@as(?u64, 42), cool.percent);
-    try std.testing.expectEqualStrings("58.0 GiB free 41.2 C", cool.detail);
+    try std.testing.expectEqualStrings("58.0 GiB free 41.2 °C", cool.detail);
     try std.testing.expectEqual(health.State.ok, cool.state);
     try std.testing.expect(cool.spark_relative);
 
@@ -421,7 +429,7 @@ test "diskRow folds usage and composite temperature into one row" {
     try std.testing.expectEqual(health.State.critical, untemped.state);
 
     const unknown = try diskRow(arena, "/srv", null, .{ .milli_celsius = 41_200 }, usage_thresholds, temp_thresholds, &.{});
-    try std.testing.expectEqualStrings("-- free 41.2 C", unknown.detail);
+    try std.testing.expectEqualStrings("-- free 41.2 °C", unknown.detail);
     try std.testing.expectEqual(health.State.unknown, unknown.state);
 }
 
@@ -438,15 +446,15 @@ test "history keeps newest values in order" {
     try std.testing.expectEqual(@as(?u64, history_capacity + 4), values[values.len - 1]);
 }
 
-test "network rates reset on first sample and interface change" {
-    var sampler = Sampler{
-        .allocator = std.testing.allocator,
-        .cfg = undefined,
-        .histories = &.{},
-        .disks = &.{},
-    };
+test "CPU, network and disk rates use consecutive samples and tolerate resets" {
+    var sampler = try Sampler.init(std.testing.allocator, .{ .mounts = &.{"/"}, .thresholds = .{} });
+    defer sampler.deinit();
     const first = Io.Timestamp.fromNanoseconds(1_000_000_000);
     const second = Io.Timestamp.fromNanoseconds(2_000_000_000);
+
+    try std.testing.expectEqual(0, sampler.cpuUtilRate(.{ .total = 1000, .idle = 800 }));
+    try std.testing.expectEqual(75, sampler.cpuUtilRate(.{ .total = 1100, .idle = 825 }));
+    try std.testing.expectEqual(0, sampler.cpuUtilRate(.{ .total = 1110, .idle = 850 }));
 
     try std.testing.expectEqual(NetworkRates{}, sampler.networkRates("eth0", .{ .rx_bytes = 100, .tx_bytes = 200 }, first));
     try std.testing.expectEqual(
@@ -454,35 +462,9 @@ test "network rates reset on first sample and interface change" {
         sampler.networkRates("eth0", .{ .rx_bytes = 150, .tx_bytes = 300 }, second),
     );
     try std.testing.expectEqual(NetworkRates{}, sampler.networkRates("wlan0", .{ .rx_bytes = 1000, .tx_bytes = 1000 }, second));
-}
 
-test "cpu utilization derives busy percent from jiffie deltas" {
-    var sampler = Sampler{
-        .allocator = std.testing.allocator,
-        .cfg = undefined,
-        .histories = &.{},
-        .disks = &.{},
-    };
-
-    try std.testing.expectEqual(@as(u64, 0), sampler.cpuUtilRate(.{ .total = 1000, .idle = 800 }));
-    try std.testing.expectEqual(@as(u64, 75), sampler.cpuUtilRate(.{ .total = 1100, .idle = 825 }));
-    try std.testing.expectEqual(@as(u64, 0), sampler.cpuUtilRate(.{ .total = 1200, .idle = 925 }));
-}
-
-test "disk io rate sums read and write deltas after the first sample" {
-    var io_state = [_]?TimedDiskIo{null};
-    var sampler = Sampler{
-        .allocator = std.testing.allocator,
-        .cfg = undefined,
-        .histories = &.{},
-        .disks = &.{},
-        .disk_io = &io_state,
-    };
-    const first = Io.Timestamp.fromNanoseconds(1_000_000_000);
-    const second = Io.Timestamp.fromNanoseconds(2_000_000_000);
-
-    try std.testing.expectEqual(@as(u64, 0), sampler.diskIoRate(0, .{ .read_bytes = 1000, .write_bytes = 2000 }, first));
-    try std.testing.expectEqual(@as(u64, 1500), sampler.diskIoRate(0, .{ .read_bytes = 1500, .write_bytes = 3000 }, second));
+    try std.testing.expectEqual(0, sampler.diskIoRate(0, .{ .read_bytes = 1000, .write_bytes = 2000 }, first));
+    try std.testing.expectEqual(1500, sampler.diskIoRate(0, .{ .read_bytes = 1500, .write_bytes = 3000 }, second));
 }
 
 test "network percent scales against link speed" {

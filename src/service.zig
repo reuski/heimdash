@@ -7,8 +7,7 @@ const credential = @import("credential.zig");
 const render = @import("render.zig");
 const summary = @import("summary.zig");
 
-const probe_timeout_seconds = 2;
-const summary_timeout_seconds = 2;
+const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
 
 pub const Service = struct {
     name: []const u8,
@@ -21,7 +20,7 @@ pub const Service = struct {
     stamp: ?[]const u8 = null,
 };
 
-pub fn cards(arena: std.mem.Allocator, services: []const Service) ![]const render.ServiceCard {
+pub fn cards(arena: std.mem.Allocator, services: []const Service) ![]render.ServiceCard {
     const result = try arena.alloc(render.ServiceCard, services.len);
     for (services, 0..) |svc, i| result[i] = .{ .name = svc.name, .url = svc.url };
     return result;
@@ -33,23 +32,21 @@ pub fn collect(
     gpa: std.mem.Allocator,
     services: []const Service,
     credentials_directory: ?[]const u8,
-) !render.Services {
-    const states = try arena.alloc(render.ServiceReachability, services.len);
-    const summaries = try arena.alloc(render.ServiceSummary, services.len);
-    const raw = try arena.alloc(render.ServiceSummary, services.len);
-
+) ![]const render.ServiceCard {
+    const items = try cards(arena, services);
     const scratch = try arena.alloc(std.heap.ArenaAllocator, services.len);
     for (scratch) |*state| state.* = .init(gpa);
     defer for (scratch) |*state| state.deinit();
 
     var group: Io.Group = .init;
-    for (services, 0..) |svc, i|
-        group.async(io, collectOne, .{ scratch[i].allocator(), io, gpa, credentials_directory, svc, &states[i], &raw[i] });
-    group.await(io) catch {};
-
-    for (raw, 0..) |item, i| summaries[i] = .{ .text = try arena.dupe(u8, item.text) };
-
-    return .{ .items = try cards(arena, services), .states = states, .summaries = summaries };
+    for (services, items, scratch) |svc, *item, *state| {
+        group.concurrent(io, collectOne, .{ state.allocator(), io, gpa, credentials_directory, svc, item }) catch {
+            item.reachability = .down;
+        };
+    }
+    try group.await(io);
+    for (items) |*item| item.summary = try arena.dupe(u8, item.summary);
+    return items;
 }
 
 fn collectOne(
@@ -58,38 +55,50 @@ fn collectOne(
     gpa: std.mem.Allocator,
     credentials_directory: ?[]const u8,
     svc: Service,
-    state_out: *render.ServiceReachability,
-    summary_out: *render.ServiceSummary,
+    item: *render.ServiceCard,
 ) void {
-    state_out.* = probeService(gpa, io, svc);
-    summary_out.* = serviceSummary(arena, io, gpa, credentials_directory, svc);
+    const adapter = if (svc.kind) |kind| summary.adapterForKind(kind) else null;
+    item.reachability = .down;
+    const value: summary.Value = if (adapter == .backup) blk: {
+        const age = stampAgeSeconds(io, svc.stamp orelse return) catch return;
+        if (age <= summary.backup_stale_seconds) item.reachability = .up;
+        break :blk .{ .backup = .{ .age_seconds = age } };
+    } else if (adapter == .mumble) blk: {
+        const endpoint = svc.api orelse svc.url;
+        const ping = timedPing(io, svc.check orelse endpoint);
+        if (ping != null) item.reachability = .up;
+        const result = if (svc.check != null) timedPing(io, endpoint) else ping;
+        break :blk .{ .mumble = result orelse return };
+    } else blk: {
+        item.reachability = timed(io, probeUrl, .{ gpa, io, svc.check orelse svc.url }) orelse .down;
+        const result = timed(io, fetchSummaryValue, .{
+            gpa, arena, io, adapter orelse return, svc, credentials_directory,
+        }) orelse return;
+        break :blk result catch return;
+    };
+    var out: Io.Writer.Allocating = .init(arena);
+    value.write(&out.writer) catch return;
+    item.summary = out.written();
 }
 
-fn probeService(gpa: std.mem.Allocator, io: Io, svc: Service) render.ServiceReachability {
-    if (serviceAdapter(svc) == .backup) return probeBackup(io, svc.stamp);
-    if (serviceAdapter(svc) == .mumble)
-        return within(io, probe_timeout_seconds, probeMumble, .{ io, svc.check orelse svc.api orelse svc.url }) orelse .down;
-    return within(io, probe_timeout_seconds, probeUrl, .{ gpa, io, svc.check orelse svc.url }) orelse .down;
+fn timedPing(io: Io, endpoint: []const u8) ?summary.Mumble {
+    const result = timed(io, mumblePing, .{ io, endpoint }) orelse return null;
+    return result catch null;
 }
 
-fn probeBackup(io: Io, stamp: ?[]const u8) render.ServiceReachability {
-    const stamp_path = stamp orelse return .down;
-    const age = stampAgeSeconds(io, stamp_path) catch return .down;
-    return if (age <= summary.backup_stale_seconds) .up else .down;
-}
-
-fn serviceAdapter(svc: Service) ?summary.Adapter {
-    return summary.adapterForKind(svc.kind orelse return null);
-}
-
-fn probeMumble(io: Io, endpoint_url: []const u8) render.ServiceReachability {
-    _ = mumblePing(io, endpoint_url) catch return .down;
-    return .up;
+fn resolveMumble(io: Io, endpoint: summary.UdpEndpoint) !net.IpAddress {
+    if (net.IpAddress.resolve(io, endpoint.host, endpoint.port)) |ip| return ip else |_| {}
+    const host = try net.HostName.init(endpoint.host);
+    var buffer: [16]net.HostName.LookupResult = undefined;
+    var results: Io.Queue(net.HostName.LookupResult) = .init(&buffer);
+    try host.lookup(io, &results, .{ .port = endpoint.port });
+    while (results.getOne(io)) |result| {
+        if (result == .address) return result.address;
+    } else |err| return err;
 }
 
 fn mumblePing(io: Io, endpoint_url: []const u8) !summary.Mumble {
-    const endpoint = try summary.udpEndpoint(endpoint_url);
-    const address = try net.IpAddress.resolve(io, endpoint.host, endpoint.port);
+    const address = try resolveMumble(io, try summary.udpEndpoint(endpoint_url));
     const bind_address: net.IpAddress = switch (address) {
         .ip4 => .{ .ip4 = .unspecified(0) },
         .ip6 => .{ .ip6 = .unspecified(0) },
@@ -116,301 +125,185 @@ fn stampAgeSeconds(io: Io, stamp_path: []const u8) !u64 {
     const n = try fr.interface.readSliceShort(&buf);
     const stamped = summary.parseStampSeconds(buf[0..n]) orelse return error.SummaryUnavailable;
     const now: u64 = @intCast(@max(Io.Timestamp.now(io, .real).toSeconds(), 0));
-    return if (now > stamped) now - stamped else 0;
-}
-
-fn atticValue(io: Io, stamp_path: []const u8) !summary.Attic {
-    return .{ .primed_age_seconds = try stampAgeSeconds(io, stamp_path) };
-}
-
-fn backupValue(io: Io, stamp_path: []const u8) !summary.Backup {
-    return .{ .age_seconds = try stampAgeSeconds(io, stamp_path) };
+    return now -| stamped;
 }
 
 fn probeUrl(gpa: std.mem.Allocator, io: Io, url: []const u8) render.ServiceReachability {
     var client: http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
 
-    const result = client.fetch(.{
-        .location = .{ .url = url },
-        .method = .GET,
-        .redirect_behavior = .unhandled,
-        .keep_alive = false,
-    }) catch return .down;
-
-    return if (isReachableStatus(result.status)) .up else .down;
+    const uri = std.Uri.parse(url) catch return .down;
+    var request = client.request(.GET, uri, .{ .redirect_behavior = .unhandled, .keep_alive = false }) catch return .down;
+    defer request.deinit();
+    request.sendBodiless() catch return .down;
+    const response = request.receiveHead(&.{}) catch return .down;
+    return if (isReachableStatus(response.head.status)) .up else .down;
 }
 
 fn isReachableStatus(status: http.Status) bool {
-    return switch (status) {
-        .unauthorized, .forbidden, .not_found => true,
-        else => switch (status.class()) {
-            .success, .redirect => true,
-            else => false,
-        },
+    return switch (status.class()) {
+        .success, .redirect => true,
+        else => status == .unauthorized or status == .forbidden,
     };
 }
 
-fn serviceSummary(arena: std.mem.Allocator, io: Io, gpa: std.mem.Allocator, credentials_directory: ?[]const u8, svc: Service) render.ServiceSummary {
-    const adapter = summary.adapterForKind(svc.kind orelse return .{}) orelse return .{};
-    if (adapter == .home_assistant and svc.entity == null) return .{};
-    if ((adapter == .attic or adapter == .backup) and svc.stamp == null) return .{};
-    const credential_value: ?[]const u8 = if (svc.credential) |name| value: {
-        const credential_bytes = readCredentialBytes(arena, io, credentials_directory, name) catch return .{};
-        break :value summary.credentialHeaderValue(credential_bytes) orelse return .{};
-    } else null;
-    if (summary.requiresCredential(adapter) and credential_value == null) return .{};
-    return within(io, summary_timeout_seconds, summaryText, .{ arena, gpa, io, adapter, svc.api orelse svc.url, credential_value, svc.entity, svc.stamp }) orelse .{};
-}
-
-fn readCredentialBytes(arena: std.mem.Allocator, io: Io, credentials_directory: ?[]const u8, name: []const u8) ![]const u8 {
+fn readCredentialBytes(arena: std.mem.Allocator, io: Io, credentials_directory: ?[]const u8, name: []const u8) ![]u8 {
     const directory = credentials_directory orelse return error.CredentialUnavailable;
     const credential_path = credential.path(arena, directory, name) catch return error.CredentialUnavailable;
     return Io.Dir.cwd().readFileAlloc(io, credential_path, arena, .limited(64 * 1024)) catch return error.CredentialUnavailable;
 }
 
-fn summaryText(arena: std.mem.Allocator, gpa: std.mem.Allocator, io: Io, adapter: summary.Adapter, base_url: []const u8, credential_value: ?[]const u8, entity: ?[]const u8, stamp: ?[]const u8) render.ServiceSummary {
-    var parse_arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer parse_arena_state.deinit();
-
-    const value = fetchSummaryValue(gpa, parse_arena_state.allocator(), io, adapter, base_url, credential_value, entity, stamp) catch return .{};
-    var aw: Io.Writer.Allocating = .init(arena);
-    value.write(&aw.writer) catch return .{};
-    return .{ .text = aw.written() };
-}
-
 const RequestAuth = struct {
-    authorization: ?[]u8 = null,
-    cookie: ?[]u8 = null,
-    header_buf: [1]http.Header = undefined,
-    header_count: usize = 0,
+    header: ?http.Header = null,
+    secret: ?[]u8 = null,
 
-    fn init(
-        gpa: std.mem.Allocator,
-        client: *http.Client,
-        base_url: []const u8,
-        adapter: summary.Adapter,
-        credential_value: ?[]const u8,
-    ) !RequestAuth {
-        switch (summary.authMethod(adapter)) {
+    fn init(client: *http.Client, base_url: []const u8, adapter: summary.Adapter, credential_value: ?[]const u8) !RequestAuth {
+        const cred = credential_value orelse return .{};
+        const gpa = client.allocator;
+        const method = summary.authMethod(adapter);
+        const value = switch (method) {
             .none, .subsonic, .query_api_key => return .{},
-            .api_key => return withHeader("X-Api-Key", credential_value orelse return error.SummaryUnavailable),
-            .emby_token => return withHeader("X-Emby-Token", credential_value orelse return error.SummaryUnavailable),
-            .bearer => return .{
-                .authorization = try summary.bearerAuthorizationValue(gpa, credential_value orelse return error.SummaryUnavailable),
-            },
-            .basic => return .{
-                .authorization = try summary.basicAuthorizationValue(gpa, credential_value orelse return error.SummaryUnavailable),
-            },
-            .basic_optional => {
-                const cred = credential_value orelse return .{};
-                return .{ .authorization = try summary.basicAuthorizationValue(gpa, cred) };
-            },
-            .session_cookie => {
-                const cred = credential_value orelse return error.SummaryUnavailable;
-                const cookie = try fetchVaultwardenCookie(client, gpa, base_url, cred);
-                var auth = withHeader("Cookie", cookie);
-                auth.cookie = cookie;
-                return auth;
-            },
-        }
+            .api_key => return .{ .header = .{ .name = "X-Api-Key", .value = cred } },
+            .media_browser => try summary.jellyfinAuthorizationValue(gpa, cred),
+            .bearer => try summary.bearerAuthorizationValue(gpa, cred),
+            .basic, .basic_optional => try summary.basicAuthorizationValue(gpa, cred),
+            .session_cookie => try fetchVaultwardenCookie(client, base_url, cred),
+        };
+        return .{
+            .header = .{ .name = if (method == .session_cookie) "Cookie" else "Authorization", .value = value },
+            .secret = value,
+        };
     }
 
-    fn withHeader(name: []const u8, value: []const u8) RequestAuth {
-        var auth: RequestAuth = .{ .header_count = 1 };
-        auth.header_buf[0] = .{ .name = name, .value = value };
-        return auth;
-    }
-
-    fn headers(auth: *const RequestAuth) []const http.Header {
-        return auth.header_buf[0..auth.header_count];
-    }
-
-    fn deinit(auth: *RequestAuth, gpa: std.mem.Allocator) void {
-        for ([_]?[]u8{ auth.authorization, auth.cookie }) |secret| if (secret) |value| {
+    fn deinit(auth: RequestAuth, gpa: std.mem.Allocator) void {
+        if (auth.secret) |value| {
             @memset(value, 0);
             gpa.free(value);
-        };
+        }
     }
 };
 
-fn fetchSummaryValue(gpa: std.mem.Allocator, parse_arena: std.mem.Allocator, io: Io, adapter: summary.Adapter, base_url: []const u8, credential_value: ?[]const u8, entity: ?[]const u8, stamp: ?[]const u8) !summary.Value {
-    if (adapter == .mumble) return .{ .mumble = try mumblePing(io, base_url) };
+fn fetchSummaryValue(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: Io,
+    adapter: summary.Adapter,
+    svc: Service,
+    credentials_directory: ?[]const u8,
+) !summary.Value {
     if (adapter == .attic) {
-        const stamp_path = stamp orelse return error.SummaryUnavailable;
-        return .{ .attic = try atticValue(io, stamp_path) };
-    }
-    if (adapter == .backup) {
-        const stamp_path = stamp orelse return error.SummaryUnavailable;
-        return .{ .backup = try backupValue(io, stamp_path) };
+        const age = try stampAgeSeconds(io, svc.stamp orelse return error.SummaryUnavailable);
+        return .{ .attic = .{ .primed_age_seconds = age } };
     }
 
+    const bytes = if (svc.credential) |name| try readCredentialBytes(arena, io, credentials_directory, name) else null;
+    defer if (bytes) |raw| @memset(raw, 0);
+    const credential_value = if (bytes) |raw| summary.credentialHeaderValue(raw) orelse return error.InvalidCredential else null;
+    if (summary.requiresCredential(adapter) and credential_value == null) return error.CredentialUnavailable;
+
+    const base_url = svc.api orelse svc.url;
     var client: http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
-
-    var auth: RequestAuth = try .init(gpa, &client, base_url, adapter, credential_value);
+    const auth: RequestAuth = try .init(&client, base_url, adapter, credential_value);
     defer auth.deinit(gpa);
+    const api = SummaryApi{ .client = &client, .base_url = base_url, .adapter = adapter, .auth = &auth };
 
-    switch (adapter) {
-        .sonarr, .radarr, .lidarr => {
-            const status_json = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(status_json);
-            const queue_json = try fetchSummaryBody(&client, gpa, base_url, summary.arrQueueStatusPath(adapter).?, &auth);
-            defer gpa.free(queue_json);
-            return .{ .arr = try summary.parseArr(parse_arena, status_json, queue_json) };
-        },
-        .prowlarr => {
-            const status_json = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(status_json);
-            const health_json = try fetchSummaryBody(&client, gpa, base_url, summary.prowlarrHealthPath(), &auth);
-            defer gpa.free(health_json);
-            const indexer_json = try fetchSummaryBody(&client, gpa, base_url, summary.prowlarrIndexerPath(), &auth);
-            defer gpa.free(indexer_json);
-            return .{ .prowlarr = try summary.parseProwlarr(parse_arena, status_json, health_json, indexer_json) };
-        },
-        .jellyfin => {
-            const status_json = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(status_json);
-            const counts_json = try fetchSummaryBody(&client, gpa, base_url, summary.jellyfinItemCountsPath(), &auth);
-            defer gpa.free(counts_json);
-            return .{ .jellyfin = try summary.parseJellyfin(parse_arena, status_json, counts_json) };
-        },
-        .adguard => {
-            const status_json = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(status_json);
-            const stats_json = try fetchSummaryBody(&client, gpa, base_url, summary.adguardStatsPath(), &auth);
-            defer gpa.free(stats_json);
-            return .{ .adguard = try summary.parseAdGuard(parse_arena, status_json, stats_json) };
-        },
-        .qbittorrent => {
-            const version_text = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(version_text);
-            const transfer_json = try fetchSummaryBody(&client, gpa, base_url, summary.qbittorrentTransferPath(), &auth);
-            defer gpa.free(transfer_json);
-            return .{ .qbittorrent = try summary.parseQbittorrent(parse_arena, version_text, transfer_json) };
-        },
-        .sabnzbd => {
-            const api_key = credential_value orelse return error.SummaryUnavailable;
-            const queue_path = try summary.sabnzbdQueuePath(gpa, api_key);
-            defer {
-                @memset(queue_path, 0);
-                gpa.free(queue_path);
-            }
-            const queue_json = try fetchSummaryBody(&client, gpa, base_url, queue_path, &auth);
-            defer gpa.free(queue_json);
-            return .{ .sabnzbd = try summary.parseSabnzbd(parse_arena, queue_json) };
-        },
-        .home_assistant => {
-            const entity_id = entity orelse return error.SummaryUnavailable;
-            const entity_path = try summary.homeAssistantStatePath(gpa, entity_id);
-            defer gpa.free(entity_path);
-            const entity_json = try fetchSummaryBody(&client, gpa, base_url, entity_path, &auth);
-            defer gpa.free(entity_json);
-            return .{ .home_assistant = try summary.parseHomeAssistant(parse_arena, entity_json) };
-        },
-        .audiobookshelf => {
-            const libraries_json = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(libraries_json);
-            const library_ids = try summary.parseAudiobookshelfBookLibraries(parse_arena, libraries_json);
-
-            var book_count: u64 = 0;
-            var duration_seconds: u64 = 0;
-            for (library_ids) |library_id| {
-                const stats_path = try summary.audiobookshelfStatsPath(gpa, library_id);
-                defer gpa.free(stats_path);
-                const stats_json = try fetchSummaryBody(&client, gpa, base_url, stats_path, &auth);
-                defer gpa.free(stats_json);
-                const stats = try summary.parseAudiobookshelfStats(parse_arena, stats_json);
-                book_count += stats.items;
-                duration_seconds += stats.duration_seconds;
-            }
-            return .{ .audiobookshelf = .{ .book_count = book_count, .duration_seconds = duration_seconds } };
-        },
-        .vaultwarden => {
-            const users_json = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(users_json);
-            return .{ .vaultwarden = try summary.parseVaultwarden(parse_arena, users_json) };
-        },
-        .maintainerr => {
-            const metrics_json = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(metrics_json);
-            return .{ .maintainerr = try summary.parseMaintainerr(parse_arena, metrics_json) };
-        },
-        .valheim => {
-            const status_json = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(status_json);
-            return .{ .valheim = try summary.parseValheim(parse_arena, status_json) };
-        },
-        .calibre => {
-            const feed_xml = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(feed_xml);
-            return .{ .calibre = try summary.parseCalibre(feed_xml) };
-        },
-        .navidrome => {
-            const cred = credential_value orelse return error.SummaryUnavailable;
+    const custom_path = switch (adapter) {
+        .sabnzbd => try summary.sabnzbdQueuePath(gpa, credential_value.?),
+        .home_assistant => try summary.homeAssistantStatePath(gpa, svc.entity orelse return error.SummaryUnavailable),
+        .navidrome => blk: {
             var salt_bytes: [8]u8 = undefined;
             io.random(&salt_bytes);
             const salt = std.fmt.bytesToHex(salt_bytes, .lower);
-            const query = try summary.navidromeAuthQuery(gpa, cred, &salt);
-            defer gpa.free(query);
-            const path = try std.fmt.allocPrint(gpa, "{s}?{s}", .{ summary.systemStatusPath(adapter).?, query });
-            defer gpa.free(path);
-            const status_json = try fetchSummaryBody(&client, gpa, base_url, path, &auth);
-            defer gpa.free(status_json);
-            return .{ .navidrome = try summary.parseNavidrome(parse_arena, status_json) };
+            break :blk try summary.navidromePath(gpa, credential_value.?, &salt);
         },
-        .skaldi => {
-            const health_json = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(health_json);
-            return .{ .skaldi = try summary.parseSkaldi(parse_arena, health_json) };
+        else => null,
+    };
+    defer if (custom_path) |path| {
+        @memset(path, 0);
+        gpa.free(path);
+    };
+    const body = try api.get(custom_path orelse summary.requestPath(adapter).?);
+    defer gpa.free(body);
+
+    return switch (adapter) {
+        .sonarr, .radarr, .lidarr => .{ .arr = try summary.parseArr(arena, body) },
+        .prowlarr => blk: {
+            const indexers = try api.get("/api/v1/indexer");
+            defer gpa.free(indexers);
+            break :blk .{ .prowlarr = try summary.parseProwlarr(arena, body, indexers) };
         },
-        .tome => {
-            const overview_json = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(overview_json);
-            return .{ .tome = try summary.parseTome(parse_arena, overview_json) };
+        .jellyfin => .{ .jellyfin = try summary.parseJellyfin(arena, body) },
+        .adguard => blk: {
+            const stats = try api.get("/control/stats");
+            defer gpa.free(stats);
+            break :blk .{ .adguard = try summary.parseAdGuard(arena, body, stats) };
         },
-        .trek => {
-            const health_json = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(health_json);
-            return .{ .trek = try summary.parseTrek(parse_arena, health_json) };
+        .qbittorrent => .{ .qbittorrent = try summary.parseQbittorrent(arena, body) },
+        .sabnzbd => .{ .sabnzbd = try summary.parseSabnzbd(arena, body) },
+        .home_assistant => .{ .home_assistant = try summary.parseHomeAssistant(arena, body) },
+        .audiobookshelf => blk: {
+            const ids = try summary.parseAudiobookshelfBookLibraries(arena, body);
+            var books: summary.Audiobookshelf = .{ .book_count = 0, .duration_seconds = 0 };
+            for (ids) |id| {
+                const path = try summary.audiobookshelfStatsPath(gpa, id);
+                defer gpa.free(path);
+                const stats_body = try api.get(path);
+                defer gpa.free(stats_body);
+                const stats = try summary.parseAudiobookshelfStats(arena, stats_body);
+                books.book_count = try std.math.add(u64, books.book_count, stats.items);
+                books.duration_seconds = try std.math.add(u64, books.duration_seconds, stats.duration_seconds);
+            }
+            break :blk .{ .audiobookshelf = books };
         },
-        .ntfy => {
-            const body = try fetchSummaryBody(&client, gpa, base_url, summary.systemStatusPath(adapter).?, &auth);
-            defer gpa.free(body);
-            return .{ .ntfy = summary.parseNtfy(parse_arena, body) };
-        },
-        .mumble => unreachable,
-        .attic => unreachable,
-        .backup => unreachable,
-    }
+        .vaultwarden => .{ .vaultwarden = try summary.parseVaultwarden(arena, body) },
+        .maintainerr => .{ .maintainerr = try summary.parseMaintainerr(arena, body) },
+        .valheim => .{ .valheim = try summary.parseValheim(arena, body) },
+        .calibre => .{ .calibre = try summary.parseCalibre(arena, body) },
+        .navidrome => .{ .navidrome = try summary.parseNavidrome(arena, body) },
+        .skaldi => .{ .skaldi = try summary.parseSkaldi(arena, body) },
+        .tome => .{ .tome = try summary.parseTome(arena, body) },
+        .trek => .{ .trek = try summary.parseTrek(arena, body) },
+        .ntfy => .{ .ntfy = summary.parseNtfy(arena, body) },
+        .mumble, .attic, .backup => unreachable,
+    };
 }
 
-fn fetchSummaryBody(client: *http.Client, gpa: std.mem.Allocator, base_url: []const u8, path: []const u8, auth: *const RequestAuth) ![]u8 {
-    const url = try endpointUrl(gpa, base_url, path);
-    defer {
-        @memset(url, 0);
-        gpa.free(url);
+const SummaryApi = struct {
+    client: *http.Client,
+    base_url: []const u8,
+    adapter: summary.Adapter,
+    auth: *const RequestAuth,
+
+    fn get(api: SummaryApi, path: []const u8) ![]u8 {
+        const gpa = api.client.allocator;
+        const url = try endpointUrl(gpa, api.base_url, path);
+        defer {
+            @memset(url, 0);
+            gpa.free(url);
+        }
+        const headers: []const http.Header = if (api.auth.header) |*h| h[0..1] else &.{};
+        var request = try api.client.request(.GET, try std.Uri.parse(url), .{
+            .redirect_behavior = .unhandled,
+            .headers = .{ .authorization = .omit },
+            .extra_headers = headers,
+        });
+        defer request.deinit();
+        try request.sendBodiless();
+        var response = try request.receiveHead(&.{});
+        if (!summary.acceptsStatus(api.adapter, response.head.status)) return error.SummaryUnavailable;
+
+        var transfer: [64]u8 = undefined;
+        var decompress: http.Decompress = undefined;
+        var window: [std.compress.flate.max_window_len]u8 = undefined;
+        const reader = response.readerDecompressing(&transfer, &decompress, &window);
+        return reader.allocRemaining(gpa, .limited(4 * 1024 * 1024));
     }
+};
 
-    var aw: Io.Writer.Allocating = .init(gpa);
-    errdefer aw.deinit();
-
-    const result = try client.fetch(.{
-        .location = .{ .url = url },
-        .method = .GET,
-        .response_writer = &aw.writer,
-        .redirect_behavior = .unhandled,
-        .keep_alive = true,
-        .headers = .{ .authorization = if (auth.authorization) |value| .{ .override = value } else .default },
-        .extra_headers = auth.headers(),
-    });
-
-    if (!summary.isAvailableHttpStatus(result.status)) return error.SummaryUnavailable;
-    return try aw.toOwnedSlice();
-}
-
-fn fetchVaultwardenCookie(client: *http.Client, gpa: std.mem.Allocator, base_url: []const u8, credential_value: []const u8) ![]u8 {
-    const url = try endpointUrl(gpa, base_url, summary.vaultwardenLoginPath());
+fn fetchVaultwardenCookie(client: *http.Client, base_url: []const u8, credential_value: []const u8) ![]u8 {
+    const gpa = client.allocator;
+    const url = try endpointUrl(gpa, base_url, "/admin");
     defer gpa.free(url);
     const body = try summary.vaultwardenLoginBody(gpa, credential_value);
     defer {
@@ -443,25 +336,30 @@ fn fetchVaultwardenCookie(client: *http.Client, gpa: std.mem.Allocator, base_url
 
 fn endpointUrl(allocator: std.mem.Allocator, base_url: []const u8, path: []const u8) ![]u8 {
     const root = std.mem.trimEnd(u8, base_url, "/");
-    return std.fmt.allocPrint(allocator, "{s}{s}", .{ root, path });
+    return allocator.print("{s}{s}", .{ root, path });
 }
 
-fn within(io: Io, seconds: i64, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) ?@typeInfo(@TypeOf(func)).@"fn".return_type.? {
+fn timed(io: Io, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) ?@typeInfo(@TypeOf(func)).@"fn".return_type.? {
     const Result = @typeInfo(@TypeOf(func)).@"fn".return_type.?;
-    const Race = union(enum) { value: Result, expired: void };
-    var buffer: [2]Race = undefined;
-    var race: Io.Select(Race) = .init(io, &buffer);
-    defer race.cancelDiscard();
-
-    race.concurrent(.value, func, args) catch return @call(.auto, func, args);
-    race.concurrent(.expired, expire, .{ io, seconds }) catch {};
-
-    return switch (race.await() catch return null) {
-        .value => |value| value,
-        .expired => null,
+    const Task = struct {
+        fn run(ctx: Io, done: *Io.Event, out: *Result, params: @TypeOf(args)) void {
+            defer done.set(ctx);
+            out.* = @call(.auto, func, params);
+        }
     };
+    var done: Io.Event = .unset;
+    var result: Result = undefined;
+    var future = io.concurrent(Task.run, .{ io, &done, &result, args }) catch return null;
+    defer future.cancel(io);
+    done.waitTimeout(io, timeout) catch return null;
+    return result;
 }
 
-fn expire(io: Io, seconds: i64) void {
-    Io.sleep(io, .fromSeconds(seconds), .awake) catch {};
+test "protected services can be reachable without usable summary responses" {
+    for ([_]http.Status{ .ok, .found, .unauthorized, .forbidden }) |status|
+        try std.testing.expect(isReachableStatus(status));
+    try std.testing.expect(!summary.acceptsStatus(.jellyfin, .unauthorized));
+    try std.testing.expect(!isReachableStatus(.not_found));
+    try std.testing.expect(!isReachableStatus(.service_unavailable));
+    try std.testing.expect(summary.acceptsStatus(.trek, .service_unavailable));
 }

@@ -29,58 +29,47 @@
           ...
         }:
         let
-          inherit (pkgs) zig zls;
+          inherit (pkgs) lib zig zls;
+          linuxOnly = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux;
         in
         {
-          packages = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            default = pkgs.stdenv.mkDerivation {
-              pname = "heimdash";
-              version = "0.0.0";
-              src = ./.;
+          packages = linuxOnly {
+            default = pkgs.stdenvNoCC.mkDerivation {
+              name = "heimdash";
+              src = lib.fileset.toSource {
+                root = ./.;
+                fileset = lib.fileset.unions [
+                  ./assets
+                  ./src
+                  ./build.zig
+                  ./build.zig.zon
+                ];
+              };
 
               nativeBuildInputs = [ zig ];
-
-              dontConfigure = true;
-              dontInstall = true;
-
-              buildPhase = ''
-                runHook preBuild
-                export ZIG_GLOBAL_CACHE_DIR=$(mktemp -d)
-                zig build install --prefix $out -Doptimize=ReleaseSafe -Dcpu=baseline
-                runHook postBuild
-              '';
+              dontBuild = true;
+              doCheck = true;
+              dontPatchELF = true;
 
               meta = {
                 description = "NixOS home-server dashboard (Zig + Datastar)";
                 homepage = "https://github.com/reuski/heimdash";
-                license = pkgs.lib.licenses.agpl3Only;
+                license = lib.licenses.agpl3Only;
                 mainProgram = "heimdash";
-                platforms = pkgs.lib.platforms.linux;
+                platforms = lib.platforms.linux;
               };
             };
           };
 
-          checks = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            unit-tests = pkgs.stdenv.mkDerivation {
-              name = "heimdash-unit-tests";
-              src = ./.;
-              nativeBuildInputs = [ zig ];
-              dontConfigure = true;
-              dontInstall = true;
-              buildPhase = ''
-                runHook preBuild
-                export ZIG_GLOBAL_CACHE_DIR=$(mktemp -d)
-                zig build test -Dcpu=baseline
-                touch $out
-                runHook postBuild
-              '';
-            };
+          checks = linuxOnly {
+            unit-tests = config.packages.default;
           };
 
-          apps = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          apps = linuxOnly {
             default = {
               type = "app";
-              program = "${config.packages.default}/bin/heimdash";
+              program = lib.getExe config.packages.default;
+              meta.description = config.packages.default.meta.description;
             };
           };
 
