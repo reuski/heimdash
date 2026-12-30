@@ -2,6 +2,7 @@
   color-scheme: dark;
   --bg: #0e0e0d;
   --ink: #f3ecdb;
+  --reading: #d3cbb7;
   --dim: #b1a995;
   --accent: #ffac55;
   --online: #91d19b;
@@ -12,10 +13,11 @@
   --trace: #a48d6a;
   --led-off: #302d26;
   --scan: rgb(0 0 0 / 8%);
-  --pitch: 9px;
-  --gap: clamp(1rem, 4vw, 4rem);
-  --step: clamp(1.25rem, 3.75svh, 3.25rem);
-  --row: clamp(3.75rem, 9.5svh, 5.25rem);
+  --pitch: 11px;
+  --unit: 0.5rem;
+  --gap: round(clamp(1rem, 4vw, 4rem), var(--unit));
+  --step: 1rem;
+  --row: 4rem;
 
   font:
     clamp(100%, min(1.12vw, 2svh), 125%)/1.4 Menlo,
@@ -59,9 +61,10 @@ header {
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
-  gap: 0.5rem 1.25rem;
+  gap: var(--unit) 1rem;
   color: var(--dim);
   font-size: 0.875rem;
+  line-height: 1rem;
   letter-spacing: 0.04em;
 }
 
@@ -77,8 +80,8 @@ h1 {
 h1::after {
   content: "";
   display: inline-block;
-  width: 0.45em;
-  height: 0.14em;
+  width: 0.5em;
+  height: 0.125em;
   background: currentColor;
 }
 
@@ -123,24 +126,27 @@ nav {
   break-inside: avoid;
 }
 
+#services a,
+#metrics li {
+  min-height: var(--row);
+  padding-top: var(--unit);
+  align-content: start;
+  gap: 0.25rem var(--unit);
+  line-height: 1.25rem;
+}
+
 #services a {
   position: relative;
   display: grid;
-  grid-template-columns: 0.5rem minmax(0, 1fr);
-  gap: 0.2rem 0.625rem;
+  grid-template-columns: var(--unit) minmax(0, 1fr);
   align-items: center;
-  align-content: start;
-  min-height: var(--row);
-  padding-block: 0.375rem 0.125rem;
-  font-size: 1rem;
   text-decoration: none;
   color: inherit;
 }
 
-#services a::before {
-  content: "▪" / "";
-  justify-self: center;
-  color: var(--lamp);
+#services .is-up a::before {
+  content: "";
+  border-top: var(--unit) solid var(--lamp);
 }
 
 main:has(.checking) nav {
@@ -148,8 +154,10 @@ main:has(.checking) nav {
 }
 
 #services .is-checking a::before {
-  content: "▫" / "";
-  color: var(--dim);
+  content: "";
+  box-sizing: border-box;
+  height: var(--unit);
+  border: 1px solid var(--dim);
 }
 
 #services .is-down {
@@ -158,7 +166,9 @@ main:has(.checking) nav {
 
 #services .is-down a::before {
   content: "×" / "";
-  color: inherit;
+  justify-self: center;
+  font-size: 1.25rem;
+  line-height: 1rem;
   font-weight: bold;
 }
 
@@ -167,11 +177,17 @@ main:has(.checking) nav {
   justify-self: start;
 }
 
+.service-summary,
+.free,
+.label::after {
+  font-size: 0.8125rem;
+  line-height: 1rem;
+}
+
 .service-summary {
   grid-column: 2;
   min-height: 1lh;
   color: var(--dim);
-  font-size: 0.8125rem;
 }
 
 .service-state {
@@ -195,6 +211,7 @@ main:has(.checking) nav {
 
 #metrics {
   grid-area: metrics;
+  color: var(--reading);
   --signal: var(--accent);
 }
 
@@ -240,9 +257,6 @@ h2::after {
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
-  align-content: center;
-  min-height: var(--row);
-  gap: 0.25rem 0.5rem;
   font-size: 0.875rem;
 }
 
@@ -279,9 +293,8 @@ h2::after {
   content: var(--level, "");
   display: inline-block;
   width: 4ch;
-  margin-left: 0.5rem;
+  margin-left: var(--unit);
   color: var(--signal);
-  font-size: 0.8125rem;
   font-weight: bold;
   letter-spacing: 0;
 }
@@ -292,7 +305,7 @@ h2::after {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 28%;
   align-items: center;
-  gap: 1.25rem;
+  gap: 1.5rem;
 }
 
 .bar {
@@ -303,7 +316,7 @@ h2::after {
 }
 
 .meter {
-  height: 0.625rem;
+  height: 6px;
   background: var(--led-off);
   mask: repeating-linear-gradient(
     90deg,
@@ -321,7 +334,7 @@ h2::after {
 }
 
 .meter:is(.is-down, .is-up) {
-  height: 0.3125rem;
+  height: 4px;
 }
 
 .meter.is-up::before {
@@ -330,7 +343,7 @@ h2::after {
 
 .spark-svg {
   display: block;
-  height: 1.375rem;
+  height: 1.5rem;
   width: 100%;
   overflow: visible;
 }
@@ -360,16 +373,17 @@ main:has(.stale, .offline) :is(h1, #metrics li, #services li) {
     grid-template-areas: "host metrics" "services metrics";
     grid-template-columns: minmax(0, 2.1fr) minmax(20rem, 1fr);
     grid-template-rows: auto 1fr;
-    column-gap: min(5vw, 4rem);
   }
 
   #metrics ul {
     grid-template-columns: 1fr;
   }
+}
 
-  #metrics li {
-    align-content: start;
-    padding-top: 0.5rem;
+@media (width >= 60rem) and (height >= 43rem) {
+  :root {
+    --row: 4.5rem;
+    --step: 1.5rem;
   }
 }
 
@@ -389,12 +403,7 @@ main:has(.stale, .offline) :is(h1, #metrics li, #services li) {
 
 @media (width < 60rem) {
   :root {
-    --row: clamp(3.375rem, 6.35svh, 4rem);
-    --step: 1.25rem;
-  }
-
-  #system {
-    margin-top: 0.75rem;
+    --row: 3.5rem;
   }
 
   #services {
@@ -405,12 +414,8 @@ main:has(.stale, .offline) :is(h1, #metrics li, #services li) {
 }
 
 @media (width <= 42rem) {
-  :root {
-    --row: clamp(3.125rem, 6.7svh, 3.75rem);
-  }
-
-  header {
-    gap: 0.5rem 0.875rem;
+  header,
+  .service-summary {
     font-size: 0.75rem;
   }
 
@@ -418,16 +423,20 @@ main:has(.stale, .offline) :is(h1, #metrics li, #services li) {
     font-size: 1.5rem;
   }
 
-  #services {
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
-  }
-
   #services a {
     font-size: 0.875rem;
   }
+}
 
-  .service-summary {
-    font-size: 0.75rem;
+@media (width <= 42rem) and (height < 46rem) {
+  #services a {
+    min-height: 3rem;
+  }
+}
+
+@media (width < 24rem) {
+  #services {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
   }
 }
 
@@ -442,7 +451,13 @@ main:has(.stale, .offline) :is(h1, #metrics li, #services li) {
   }
 
   #services a {
-    column-gap: 0.375rem;
+    column-gap: 0.25rem;
+  }
+}
+
+@media (width < 22rem) {
+  .service-summary {
+    min-height: 2lh;
   }
 
   #metrics ul {
@@ -452,12 +467,6 @@ main:has(.stale, .offline) :is(h1, #metrics li, #services li) {
   .free {
     flex-basis: 100%;
     text-align: left;
-  }
-}
-
-@media (width < 22rem) {
-  .service-summary {
-    min-height: 2lh;
   }
 }
 
