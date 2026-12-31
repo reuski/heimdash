@@ -4,15 +4,24 @@ const net = std.Io.net;
 const http = std.http;
 
 const health = @import("health.zig");
-const format = @import("format.zig");
 const host = @import("host.zig");
 const render = @import("render.zig");
 const sampler = @import("sampler.zig");
 const service = @import("service.zig");
 
-const index_html = @embedFile("index.html");
 const style_css = @embedFile("style.css");
 const datastar_js = @embedFile("datastar.js");
+const index_html = versionAsset(versionAsset(@embedFile("index.html"), "/style.css", style_css), "/datastar.js", datastar_js);
+
+fn assetQuery(comptime asset: []const u8) []const u8 {
+    @setEvalBranchQuota(500_000);
+    return std.fmt.comptimePrint("v={x}", .{std.hash.Wyhash.hash(0, asset)});
+}
+
+fn versionAsset(comptime html: []const u8, comptime path: []const u8, comptime asset: []const u8) []const u8 {
+    const before, const after = std.mem.cut(u8, html, path) orelse @compileError("missing " ++ path);
+    return before ++ path ++ "?" ++ assetQuery(asset) ++ after;
+}
 
 const Config = struct {
     listen: []const u8,
@@ -20,6 +29,37 @@ const Config = struct {
     services: []const service.Service,
     thresholds: health.Config = .{},
     networkInterface: ?[]const u8 = null,
+};
+
+const App = struct {
+    io: Io,
+    gpa: std.mem.Allocator,
+    services: []const service.Service,
+    credentials_directory: ?[]const u8,
+    metrics: *sampler.Sampler,
+    service_mutex: Io.Mutex = .init,
+    service_event: []const u8 = "",
+    last_check: ?i64 = null,
+
+    fn pollServices(app: *App, arena: std.mem.Allocator, seen: *?i64) !?[]const u8 {
+        try app.service_mutex.lock(app.io);
+        defer app.service_mutex.unlock(app.io);
+
+        const now = Io.Timestamp.now(app.io, .awake).toSeconds();
+        if (app.last_check == null or now - app.last_check.? >= 60) {
+            const items = try service.collect(arena, app.io, app.gpa, app.services, app.credentials_directory);
+            var next: Io.Writer.Allocating = .init(app.gpa);
+            defer next.deinit();
+            try writePatch(&next.writer, render.services, items);
+            const event = try next.toOwnedSlice();
+            app.gpa.free(app.service_event);
+            app.service_event = event;
+            app.last_check = now;
+        }
+        if (seen.* == app.last_check) return null;
+        seen.* = app.last_check;
+        return try arena.dupe(u8, app.service_event);
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -37,8 +77,6 @@ pub fn main(init: std.process.Init) !void {
     const cfg = std.json.parseFromSliceLeaky(Config, arena, config_bytes, .{ .ignore_unknown_fields = true }) catch |err|
         std.process.fatal("invalid config {s}: {t}", .{ config_path, err });
 
-    const credentials_directory = init.environ_map.get("CREDENTIALS_DIRECTORY");
-
     const listen_addr = net.IpAddress.parseLiteral(cfg.listen) catch |err|
         std.process.fatal("invalid listen {s}: {t}", .{ cfg.listen, err });
 
@@ -54,6 +92,14 @@ pub fn main(init: std.process.Init) !void {
         std.process.fatal("failed to start metric sampler: {t}", .{err});
     sampler_thread.detach();
 
+    var app = App{
+        .io = io,
+        .gpa = gpa,
+        .services = cfg.services,
+        .credentials_directory = init.environ_map.get("CREDENTIALS_DIRECTORY"),
+        .metrics = &metric_sampler,
+    };
+    defer gpa.free(app.service_event);
     var server = listen_addr.listen(io, .{ .reuse_address = true }) catch |err|
         std.process.fatal("failed to bind {f}: {t}", .{ listen_addr, err });
     defer server.deinit(io);
@@ -65,7 +111,7 @@ pub fn main(init: std.process.Init) !void {
             std.log.err("accept failed: {t}", .{err});
             continue;
         };
-        const thread = std.Thread.spawn(.{}, serveConnectionThread, .{ io, gpa, &cfg, credentials_directory, &metric_sampler, stream }) catch |err| {
+        const thread = std.Thread.spawn(.{}, serveConnectionThread, .{ &app, stream }) catch |err| {
             var s = stream;
             s.close(io);
             std.log.err("thread spawn failed: {t}", .{err});
@@ -83,18 +129,19 @@ fn parseConfigArg(args: []const [:0]const u8) ?[]const u8 {
     return null;
 }
 
-fn serveConnectionThread(io: Io, gpa: std.mem.Allocator, cfg: *const Config, credentials_directory: ?[]const u8, metric_sampler: *sampler.Sampler, stream: net.Stream) void {
-    serveConnection(io, gpa, cfg, credentials_directory, metric_sampler, stream) catch |err|
+fn serveConnectionThread(app: *App, stream: net.Stream) void {
+    serveConnection(app, stream) catch |err|
         std.log.err("connection error: {t}", .{err});
 }
 
-fn serveConnection(io: Io, gpa: std.mem.Allocator, cfg: *const Config, credentials_directory: ?[]const u8, metric_sampler: *sampler.Sampler, stream: net.Stream) !void {
+fn serveConnection(app: *App, stream: net.Stream) !void {
+    const io = app.io;
     defer {
         var s = stream;
         s.close(io);
     }
 
-    var request_arena: std.heap.ArenaAllocator = .init(gpa);
+    var request_arena: std.heap.ArenaAllocator = .init(app.gpa);
     defer request_arena.deinit();
 
     var recv_buf: [4096]u8 = undefined;
@@ -104,16 +151,20 @@ fn serveConnection(io: Io, gpa: std.mem.Allocator, cfg: *const Config, credentia
     var conn: http.Server = .init(&stream_reader.interface, &stream_writer.interface);
 
     var request = conn.receiveHead() catch return;
-    try route(&request, &request_arena, io, gpa, cfg, credentials_directory, metric_sampler);
+    try route(app, &request, &request_arena);
 }
 
-fn route(req: *http.Server.Request, request_arena: *std.heap.ArenaAllocator, io: Io, gpa: std.mem.Allocator, cfg: *const Config, credentials_directory: ?[]const u8, metric_sampler: *sampler.Sampler) !void {
-    const arena = request_arena.allocator();
-    const path = requestPath(req.head.target);
-    if (std.mem.eql(u8, path, "/")) return servePage(req, arena, io, cfg, metric_sampler);
-    if (std.mem.eql(u8, path, "/stream")) return serveStream(req, request_arena, io, gpa, cfg, credentials_directory, metric_sampler);
-    if (std.mem.eql(u8, path, "/style.css")) return serveAsset(req, style_css, "text/css; charset=utf-8");
-    if (std.mem.eql(u8, path, "/datastar.js")) return serveAsset(req, datastar_js, "application/javascript; charset=utf-8");
+fn route(app: *App, req: *http.Server.Request, request_arena: *std.heap.ArenaAllocator) !void {
+    if (req.head.method != .GET and req.head.method != .HEAD) return req.respond("method not allowed\n", .{
+        .status = .method_not_allowed,
+        .keep_alive = false,
+        .extra_headers = &.{.{ .name = "allow", .value = "GET, HEAD" }},
+    });
+    const path, const query = std.mem.cutScalar(u8, req.head.target, '?') orelse .{ req.head.target, "" };
+    if (std.mem.eql(u8, path, "/")) return servePage(app, req, request_arena.allocator());
+    if (std.mem.eql(u8, path, "/stream")) return serveStream(app, req, request_arena);
+    if (std.mem.eql(u8, path, "/style.css")) return serveAsset(req, query, style_css, "text/css; charset=utf-8");
+    if (std.mem.eql(u8, path, "/datastar.js")) return serveAsset(req, query, datastar_js, "text/javascript; charset=utf-8");
     try req.respond("not found\n", .{
         .status = .not_found,
         .keep_alive = false,
@@ -121,12 +172,6 @@ fn route(req: *http.Server.Request, request_arena: *std.heap.ArenaAllocator, io:
     });
 }
 
-fn requestPath(target: []const u8) []const u8 {
-    const query = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
-    return target[0..query];
-}
-
-const asset_cache: http.Header = .{ .name = "cache-control", .value = "public, max-age=31536000, immutable" };
 const sse_headers = [_]http.Header{
     .{ .name = "content-type", .value = "text/event-stream" },
     .{ .name = "cache-control", .value = "no-store" },
@@ -134,39 +179,38 @@ const sse_headers = [_]http.Header{
 
 const stream_tick_seconds = 15;
 const stream_metrics_every_ticks = 2;
-const stream_services_every_ticks = 4;
 
-fn serveAsset(req: *http.Server.Request, body: []const u8, ctype: []const u8) !void {
+fn serveAsset(req: *http.Server.Request, query: []const u8, comptime body: []const u8, ctype: []const u8) !void {
+    const cache: http.Header = .{
+        .name = "cache-control",
+        .value = if (std.mem.eql(u8, query, comptime assetQuery(body))) "public, max-age=31536000, immutable" else "no-cache",
+    };
     try req.respond(body, .{
         .keep_alive = false,
-        .extra_headers = &.{ .{ .name = "content-type", .value = ctype }, asset_cache },
+        .extra_headers = &.{ .{ .name = "content-type", .value = ctype }, cache },
     });
 }
 
-fn servePage(req: *http.Server.Request, arena: std.mem.Allocator, io: Io, cfg: *const Config, metric_sampler: *sampler.Sampler) !void {
+fn servePage(app: *const App, req: *http.Server.Request, arena: std.mem.Allocator) !void {
     var hostname_buf: [256]u8 = undefined;
-    const host_name = host.hostname(io, &hostname_buf) catch "unknown";
+    const host_name = host.hostname(app.io, &hostname_buf) catch "unknown";
 
-    var uptime_buf: [64]u8 = undefined;
-    const uptime_text = format.uptime(&uptime_buf, host.uptime(io) catch 0);
-
-    const metric_data = try metric_sampler.snapshot(arena, io);
-    const service_items = try service.cards(arena, cfg.services);
     var aw: Io.Writer.Allocating = .init(arena);
-    defer aw.deinit();
     try render.page(&aw.writer, index_html, .{
         .hostname = host_name,
-        .uptime = uptime_text,
-        .metrics = metric_data,
-        .services = .{ .items = service_items },
+        .metrics = try app.metrics.snapshot(arena, app.io),
+        .services = try service.cards(arena, app.services),
     });
     try req.respond(aw.written(), .{
         .keep_alive = false,
-        .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "text/html; charset=utf-8" },
+            .{ .name = "cache-control", .value = "no-store" },
+        },
     });
 }
 
-fn serveStream(req: *http.Server.Request, request_arena: *std.heap.ArenaAllocator, io: Io, gpa: std.mem.Allocator, cfg: *const Config, credentials_directory: ?[]const u8, metric_sampler: *sampler.Sampler) !void {
+fn serveStream(app: *App, req: *http.Server.Request, request_arena: *std.heap.ArenaAllocator) !void {
     const method = req.head.method;
     var body_buf: [16 * 1024]u8 = undefined;
     var body = try req.respondStreaming(&body_buf, .{
@@ -176,48 +220,34 @@ fn serveStream(req: *http.Server.Request, request_arena: *std.heap.ArenaAllocato
     });
     if (method == .HEAD) return body.end();
 
-    runStream(&body, request_arena, io, gpa, cfg, credentials_directory, metric_sampler) catch |err|
+    runStream(app, &body, request_arena) catch |err|
         if (err != error.WriteFailed) return err;
 }
 
-fn runStream(body: *http.BodyWriter, request_arena: *std.heap.ArenaAllocator, io: Io, gpa: std.mem.Allocator, cfg: *const Config, credentials_directory: ?[]const u8, metric_sampler: *sampler.Sampler) !void {
-    try writeHeartbeat(body);
-    try writeStreamMetrics(body, request_arena, io, metric_sampler);
-    try writeStreamServices(body, request_arena, io, gpa, cfg, credentials_directory);
-
+fn runStream(app: *App, body: *http.BodyWriter, request_arena: *std.heap.ArenaAllocator) !void {
+    const arena = request_arena.allocator();
     var ticks: u64 = 0;
-    while (true) {
-        Io.sleep(io, .fromSeconds(stream_tick_seconds), .awake) catch return;
-        ticks += 1;
-        try writeHeartbeat(body);
-        if (ticks % stream_metrics_every_ticks == 0) try writeStreamMetrics(body, request_arena, io, metric_sampler);
-        if (ticks % stream_services_every_ticks == 0) try writeStreamServices(body, request_arena, io, gpa, cfg, credentials_directory);
+    var last_check: ?i64 = null;
+    while (true) : (ticks += 1) {
+        try body.writer.writeAll(": heartbeat\n\n");
+        if (ticks % stream_metrics_every_ticks == 0) {
+            defer _ = request_arena.reset(.free_all);
+            try writePatch(&body.writer, render.metricsPatch, try app.metrics.snapshot(arena, app.io));
+        }
+        try flushStream(body);
+        if (try app.pollServices(arena, &last_check)) |event| {
+            defer _ = request_arena.reset(.free_all);
+            try body.writer.writeAll(event);
+            try flushStream(body);
+        }
+        try Io.sleep(app.io, .fromSeconds(stream_tick_seconds), .awake);
     }
-}
-
-fn writeStreamMetrics(body: *http.BodyWriter, request_arena: *std.heap.ArenaAllocator, io: Io, metric_sampler: *sampler.Sampler) !void {
-    defer _ = request_arena.reset(.free_all);
-    const metric_data = try metric_sampler.snapshot(request_arena.allocator(), io);
-    try writePatch(&body.writer, render.metrics, metric_data);
-    try flushStream(body);
-}
-
-fn writeStreamServices(body: *http.BodyWriter, request_arena: *std.heap.ArenaAllocator, io: Io, gpa: std.mem.Allocator, cfg: *const Config, credentials_directory: ?[]const u8) !void {
-    defer _ = request_arena.reset(.free_all);
-    const service_data = try service.collect(request_arena.allocator(), io, gpa, cfg.services, credentials_directory);
-    try writePatch(&body.writer, render.services, service_data);
-    try flushStream(body);
 }
 
 fn writePatch(w: *Io.Writer, comptime renderFn: anytype, data: anytype) !void {
     try w.writeAll("event: datastar-patch-elements\ndata: elements ");
     try renderFn(w, data);
     try w.writeAll("\n\n");
-}
-
-fn writeHeartbeat(body: *http.BodyWriter) !void {
-    try body.writer.writeAll(": heartbeat\n\n");
-    try flushStream(body);
 }
 
 fn flushStream(body: *http.BodyWriter) !void {

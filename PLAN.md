@@ -1,126 +1,53 @@
-# Plan: server-rendered SVG sparklines
+# Heimdash interface design
 
-## Goal
+Heimdash puts service links first. At a glance, you should be able to find a familiar service, spot a fault and tell whether the readings are current.
 
-Add an inline trend sparkline to each metric row, rendered server-side as SVG,
-driven by the in-memory history the background sampler already accumulates. No
-client-side charting, no canvas, no new dependencies.
+**Keep the layout still.** Update values, marks and emphasis in place. Keep every configured service, metric and plot in the layout through all states. Never sort by health or require interaction to reveal a reading.
 
-## Data source (already wired)
+## Design references
 
-- `metric.Row.history: []const ?u64` is populated by `Sampler.snapshot` for every
-  row and is currently unused by the renderer. This is the only input needed.
-- Ring buffer: `sampler.history_capacity = 120` samples at
-  `sampler.sample_interval_seconds = 15` → a rolling ~30 min window.
-- `null` entries mark gaps (reader/probe failure at that tick).
-- `sampler.History.max()` exists for relative scaling.
+- **Dystopian science fiction.** Follow the logic of Ron Cobb’s [signs aboard the Nostromo in _Alien_](https://typesetinthefuture.com/2014/12/01/alien/). Give each service state one consistent mark. Reserve warnings for real faults.
+- **Cassette futurism.** Borrow the angular forms of [1970s and 1980s hardware](https://cari.institute/aesthetics/cassette-futurism). Use square lamps, straight edges and enough space between groups to distinguish them without boxes.
+- **CRT terminals.** The [DEC VT100](https://vt100.net/docs/vt100-ug/chapter3.html#SGR) uses intensity and reverse video for emphasis. Use local monospace fonts throughout, with tabular figures and a stationary underscore after the hostname. Invert the service name on hover or keyboard focus.
+- **High-end hi-fi.** Take the [Beocord 8002’s meters and numeric counter](https://beocentral.com/beocord8002) as a cue to pair segmented meters with precise readings. Adapt the [Beocenter 9000’s selective illumination](https://beocentral.com/beocenter9000) by varying brightness while keeping every label visible.
 
-### Per-row domain
+## Composition
 
-The plot domain follows a signal already present on the row:
+1. **Host.** Set the hostname in the largest type, followed by uptime and one field for the online count or update status. Omit the logo, clock and permanent `LIVE` badge.
+2. **Services.** Give the launcher about two thirds of a wide screen. Flow the configured order down three columns. Make each entry one link with a bright name, a small state mark and a quieter summary beneath. Outline the whole link on keyboard focus.
+3. **Resources.** Stack System and Disks on the right. Reserve hairlines for these two headings. Separate rows with whitespace and align their baselines.
 
-| Rows                  | `row.percent` | History values | Domain ceiling        |
-| --------------------- | ------------- | -------------- | --------------------- |
-| CPU, Memory, Disks    | set (0–100)   | percent 0–100  | fixed `100`           |
-| Temperature           | set (0–100)   | deci-celsius   | observed max in slice |
-| Network (down series) | `null`        | bytes/sec      | observed max in slice |
+On narrow screens, flow services across rows above the resources. Reduce columns and let labels wrap before shrinking type. Allow vertical scrolling.
 
-Rule: `row.percent != null and label != "Temp"` → fixed `100`; otherwise scale to
-`@max(1, observed_max)` via `metric.relativePercent`. Renderer computes the max
-from the passed slice; no new fields on `Row`.
+## Color and state
 
-Network carries two series (down history + up history). The split-meter already
-encodes both; the initial sparkline plots the **down** series only to stay
-uncluttered. Revisit a dual-trace once the single trace looks right.
+Use warm ivory on near-black, muted secondary text and one amber accent for headings, focus and meters. Define colors in [the stylesheet’s `:root`](assets/style.css). Keep surfaces flat. Limit gradients to faint static scanlines and meters. Avoid shadows, glass, emoji and blinking. Respect `prefers-reduced-motion`.
 
-## Rendering
+| Signal       | Normal                     | Change in state                                                  |
+| ------------ | -------------------------- | ---------------------------------------------------------------- |
+| Service      | Green `▪` for reachable    | Hollow `▫` while checking, red `×` and red name when down        |
+| Online count | Green when all checks pass | Red when any service is down                                     |
+| Resource     | Amber meter                | Yellow `WARN` or red `CRIT` in a reserved four-character space   |
+| Hostname     | Amber                      | Echoes the worst resource warning even when the row is offscreen |
 
-New `render.sparkline(w, history, opts)` emitting one element, called from
-`metricRow` after the meter:
+Pair color with a mark or text. Include reachability in the link’s accessible text. If a summary fails, leave its line blank and preserve the reachability result. Service and resource health are independent. A critical disk and a green `24/24 ONLINE` can coexist.
 
-```
-<span class="spark">
-  <svg class="spark-svg" viewBox="0 0 119 100" preserveAspectRatio="none" aria-hidden="true">
-    <polyline class="spark-line" points="0,72 1,68 …" />
-  </svg>
-</span>
-```
+**Freshness takes priority over the count.** Use its position for `Static snapshot`, `Checking`, `Updates stale` or `Updates offline`. Dim outdated readings and keep links usable. Restore the count only when service data arrives.
 
-- Coordinate space: `x = sample_index` (0..len-1), `y = 100 - scaled_value`
-  (SVG y is top-down; invert so higher = up). `viewBox` width = `len-1`.
-- `preserveAspectRatio="none"` stretches the fixed grid to the cell; the line
-  stays a crisp hairline via `vector-effect: non-scaling-stroke` (CSS).
-- Empty / single-point history: emit the `<svg>` wrapper with no `<polyline>`
-  (stable structure for morphing; nothing to draw yet).
-- Gaps: split into multiple `<polyline>` segments at each `null` rather than
-  interpolating across unknown time. One polyline when there are no gaps.
+Distinguish empty configuration from failure. Use `No services` in the header and `No mounts` under Disks when those lists are empty.
 
-### Morph stability (Datastar)
+## Readings and history
 
-- The metrics section is re-sent whole every `stream_metrics_every_ticks` (≈30 s)
-  and morphed by `section#metrics`. Keep the wrapper/classes identical every
-  tick so the morph reduces to a `points` attribute update.
-- Keep element order stable: `label`, `bar`, `spark`, `free`. No id churn.
-- Payload: ~120 coord pairs/row as one attribute string — a few KB per patch,
-  lighter than the existing LED grid.
+Align each value with its label. Below it, give the current meter more width and contrast than the history trace. Reserve the plot area from startup and leave gaps for missing intervals. Mark unknown readings with `--` because an empty meter alone looks like zero.
 
-## Visual style — CRT mainframe oscilloscope trace
+Keep percentages on a fixed scale. Scale network and disk activity traces to their own peaks. A disk trace can spike with plenty of space free because it measures I/O. See [Display](README.md#display) for each row’s meter, trace and reading.
 
-Restyle surface stays in `assets/style.css` + the markup in `render.zig`. All
-colors/dims come from `:root` custom properties; no hard-coded values in rules.
+**Keep PSI visible even at zero.** A busy CPU may be doing useful work. [Linux pressure stall information](https://docs.kernel.org/accounting/psi.html) shows how much time at least one task spent waiting. Show the ten-second stall percentages (`some avg10`) for CPU, memory and I/O together. Meter the highest so contention stands out.
 
-- **Trace = phosphor sweep.** 1px non-scaling stroke in the row's state color,
-  reusing `--metric-state-color` (and `--status-ok` for the network series), so
-  each sparkline matches its row's health channel. One accent channel on
-  near-black — cohesive with the meters and status dots.
-- **Glow.** Subtle `filter: drop-shadow(0 0 4px …)` keyed to the existing
-  `--metric-state-glow` / `--glow-*`, echoing the lit-LED bloom. Static, not
-  animated.
-- **Frame.** Match the meter cell: `--panel-raised` background, 1px
-  `--border-strong`, `box-shadow: inset 0 0 0 1px var(--meter-inset)`. Sharp
-  chrome, hairline radius.
-- **Baseline.** Optional 1px `--border` zero-line for the scope look. No grid
-  graticule (keep it minimal).
-- **Live cursor.** Optional small lit dot at the newest sample — reads as the
-  CRT sweep head and rhymes with the `.live` indicator. Any motion gated behind
-  `@media (prefers-reduced-motion: reduce)`.
-- **No** depth shadows, glass, gradients (the trace is line-only — the allowed
-  scanline/meter/sweep exceptions cover only the existing overlay), emoji, or
-  decorative fills. No area fill in v1; consider a faint state-color fill later
-  only if it stays within the motif.
-- New tokens in `:root`: `--spark-h` (cell height), `--spark-stroke`,
-  `--spark-glow`, `--spark-cursor`. Reuse spacing/border tokens otherwise.
+## Reviewing a change
 
-## Layout
+Name the decision a new field helps someone make. If two signals answer the same question, keep the clearer one. Update this document when the rationale changes.
 
-- Each metric row gains a `spark` cell in `#metrics li`'s grid. Size with
-  `--spark-h`; let the SVG fill width (`width: 100%`). Verify the existing
-  `label / bar / free` template still aligns at the `--meter-gap: 1px` mobile
-  breakpoint.
-- `index.html` needs no change: `render.page` overwrites `section#metrics` on
-  first paint, so sparklines are present on initial load and on every patch.
-
-## Steps
-
-1. `render.zig`: add `sparkline` + scaling helper; call from `metricRow`. Pure
-   function over `[]const ?u64`.
-2. `render.zig` tests: points count, y-inversion, percent vs relative domain,
-   gap-splitting into segments, empty-history wrapper. Update the existing
-   `metricRow` assertions for the new `spark` element.
-3. `style.css`: `.spark` / `.spark-svg` / `.spark-line` rules, `:root` tokens,
-   row grid slot, reduced-motion guard.
-4. `zig build test`, `zig build`, `zig fmt --check src/*.zig`, `git diff --check`.
-5. Visual pass against the dashboard for cohesion with meters and service cards.
-
-## Decisions to confirm before coding
-
-- Network: single down-trace (chosen) vs dual down/up traces.
-- Gaps: segment-split (chosen) vs interpolate.
-- Live cursor dot: include vs omit.
-- Baseline zero-line: include vs omit.
-
-## Non-goals
-
-- No client JS, canvas, tooltips, or interactivity.
-- No persistence beyond the existing in-memory ring.
-- No axis labels or legends — the numeric `free`/detail already carries the value.
+- With 24 short service names and two mounts, aim to fit the dashboard at 1280 × 720 and all links on the first screen at 375 × 812. Let long names and zoom take more space.
+- Compare startup, healthy operation, a missing summary, a failed service alongside a critical disk, and reconnection. Verify that links stay put and a metrics update alone cannot restore the online count.
+- Tab through a refresh. Check focus, state marks and meter levels in forced colors. At 200% zoom, check for clipped text and horizontal scrolling.

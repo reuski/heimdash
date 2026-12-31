@@ -26,9 +26,13 @@ jobs:
       - name: Update flake inputs
         run: nix flake update
       - name: Update Datastar
-        run: curl -fsSL --retry 3 https://cdn.jsdelivr.net/gh/starfederation/datastar@latest/bundles/datastar.js -o assets/datastar.js
+        run: |
+          curl -fsSL --retry 3 https://cdn.jsdelivr.net/gh/starfederation/datastar@latest/bundles/datastar.js -o assets/datastar.js
+          sed -i '/^\/\/ Datastar v/d; /^\/\/# sourceMappingURL=/d' assets/datastar.js
+          test -s assets/datastar.js
+          node --input-type=module --check < assets/datastar.js
       - name: Save updated files
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@v7
         with:
           name: updates
           retention-days: 1
@@ -47,11 +51,11 @@ jobs:
       pull-requests: write
     steps:
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Restore updated files
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@v8
         with:
           name: updates
           path: ${{ runner.temp }}/updates
@@ -64,7 +68,7 @@ jobs:
           done
       - name: Create or update pull request
         id: pr
-        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03
+        uses: peter-evans/create-pull-request@v8
         with:
           branch: chore/update-lock
           delete-branch: true

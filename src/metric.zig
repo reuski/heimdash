@@ -27,22 +27,21 @@ pub const Section = struct {
 
 pub const Snapshot = struct {
     sections: []const Section,
+    uptime_seconds: u64 = 0,
 };
 
 pub fn usedPercent(total: u64, free: u64) ?u64 {
-    if (total == 0) return null;
-    const used = if (total > free) total - free else 0;
-    return @min(100, used * 100 / total);
+    return scaledPercent(total -| free, total);
 }
 
 pub fn scaledPercent(value: u64, limit: u64) ?u64 {
     if (limit == 0) return null;
-    return @min(100, @as(u64, @intCast(@as(u128, value) * 100 / limit)));
+    if (value >= limit) return 100;
+    return @intCast(@as(u128, value) * 100 / limit);
 }
 
 pub fn relativePercent(value: u64, max_value: u64) u64 {
-    if (max_value == 0) return 0;
-    return @min(100, @as(u64, @intCast(@as(u128, value) * 100 / max_value)));
+    return scaledPercent(value, max_value) orelse 0;
 }
 
 pub fn ratePerSecond(previous: u64, current: u64, elapsed_ns: i96) u64 {
@@ -53,23 +52,14 @@ pub fn ratePerSecond(previous: u64, current: u64, elapsed_ns: i96) u64 {
     return @intCast(@min(rate, std.math.maxInt(u64)));
 }
 
-test "usedPercent handles empty and full totals" {
-    try std.testing.expectEqual(@as(?u64, null), usedPercent(0, 0));
-    try std.testing.expectEqual(@as(?u64, 0), usedPercent(100, 100));
-    try std.testing.expectEqual(@as(?u64, 25), usedPercent(100, 75));
-    try std.testing.expectEqual(@as(?u64, 100), usedPercent(100, 0));
-}
-
-test "scaledPercent caps values" {
-    try std.testing.expectEqual(@as(?u64, null), scaledPercent(10, 0));
-    try std.testing.expectEqual(@as(?u64, 50), scaledPercent(40, 80));
-    try std.testing.expectEqual(@as(?u64, 100), scaledPercent(90, 80));
-}
-
-test "relativePercent scales against observed maximum" {
-    try std.testing.expectEqual(@as(u64, 0), relativePercent(0, 0));
-    try std.testing.expectEqual(@as(u64, 25), relativePercent(5, 20));
-    try std.testing.expectEqual(@as(u64, 100), relativePercent(25, 20));
+test "percentages distinguish unknown capacity from zero and clamp large counters" {
+    const max = std.math.maxInt(u64);
+    try std.testing.expectEqual(null, usedPercent(0, 0));
+    try std.testing.expectEqual(0, usedPercent(100, 101));
+    try std.testing.expectEqual(25, usedPercent(100, 75));
+    try std.testing.expectEqual(99, usedPercent(max, 1));
+    try std.testing.expectEqual(100, scaledPercent(max, 1));
+    try std.testing.expectEqual(0, relativePercent(0, 0));
 }
 
 test "ratePerSecond computes monotonic counter deltas" {

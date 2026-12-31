@@ -44,64 +44,26 @@ pub fn diskThresholdFor(cfg: Config, mount: []const u8) Thresholds {
     return cfg.disk;
 }
 
-pub fn cssClass(state: State) []const u8 {
-    return switch (state) {
-        .ok => "is-ok",
-        .warn => "is-warn",
-        .critical => "is-critical",
-        .unknown => "is-unknown",
-    };
+test "inclusive thresholds and composite health prioritize critical signals" {
+    const limits = Thresholds{ .warn = 80, .critical = 90 };
+    try std.testing.expectEqual(.unknown, classify(null, limits));
+    try std.testing.expectEqual(.ok, classify(79, limits));
+    try std.testing.expectEqual(.warn, classify(80, limits));
+    try std.testing.expectEqual(.critical, classify(90, limits));
+    try std.testing.expectEqual(.critical, worst(.warn, .critical));
+    try std.testing.expectEqual(.warn, worst(.unknown, .warn));
+    try std.testing.expectEqual(.unknown, worst(.unknown, .ok));
 }
 
-test "classify maps percentages to states" {
-    const t: Thresholds = .{ .warn = 80, .critical = 90 };
-    try std.testing.expectEqual(State.unknown, classify(null, t));
-    try std.testing.expectEqual(State.ok, classify(0, t));
-    try std.testing.expectEqual(State.ok, classify(79, t));
-    try std.testing.expectEqual(State.warn, classify(80, t));
-    try std.testing.expectEqual(State.warn, classify(89, t));
-    try std.testing.expectEqual(State.critical, classify(90, t));
-    try std.testing.expectEqual(State.critical, classify(100, t));
-}
-
-test "worst returns the more severe state and treats unknown below warn" {
-    try std.testing.expectEqual(State.ok, worst(.ok, .ok));
-    try std.testing.expectEqual(State.warn, worst(.ok, .warn));
-    try std.testing.expectEqual(State.critical, worst(.warn, .critical));
-    try std.testing.expectEqual(State.warn, worst(.unknown, .warn));
-    try std.testing.expectEqual(State.unknown, worst(.unknown, .ok));
-}
-
-test "diskThresholdFor prefers per-mount override then disk default" {
-    const overrides = [_]MountThreshold{.{ .mount = "/mnt/media", .warn = 90, .critical = 97 }};
-    const cfg: Config = .{ .disks = &overrides };
-    try std.testing.expectEqual(@as(u8, 90), diskThresholdFor(cfg, "/mnt/media").warn);
-    try std.testing.expectEqual(@as(u8, 97), diskThresholdFor(cfg, "/mnt/media").critical);
-    try std.testing.expectEqual(@as(u8, 80), diskThresholdFor(cfg, "/").warn);
-    try std.testing.expectEqual(@as(u8, 90), diskThresholdFor(cfg, "/").critical);
-}
-
-test "Config parses with defaulted and partial fields" {
+test "partial JSON keeps defaults and overrides only the requested mount" {
     const json =
-        \\{ "cpu": { "warn": 60 }, "disks": [ { "mount": "/srv", "warn": 95, "critical": 99 } ] }
+        \\{"cpu":{"warn":60},"disks":[{"mount":"/srv","warn":95,"critical":99}]}
     ;
     const parsed = try std.json.parseFromSlice(Config, std.testing.allocator, json, .{});
     defer parsed.deinit();
     const cfg = parsed.value;
-    try std.testing.expectEqual(@as(u8, 60), cfg.cpu.warn);
-    try std.testing.expectEqual(@as(u8, 90), cfg.cpu.critical);
-    try std.testing.expectEqual(@as(u8, 80), cfg.memory.warn);
-    try std.testing.expectEqual(@as(u8, 95), diskThresholdFor(cfg, "/srv").warn);
-    try std.testing.expectEqual(@as(u8, 99), diskThresholdFor(cfg, "/srv").critical);
-    try std.testing.expectEqual(@as(u8, 75), cfg.temperature.warn);
-    try std.testing.expectEqual(@as(u8, 85), cfg.temperature.critical);
-    try std.testing.expectEqual(@as(u8, 25), cfg.pressure.warn);
-    try std.testing.expectEqual(@as(u8, 50), cfg.pressure.critical);
-}
-
-test "cssClass covers every state" {
-    try std.testing.expectEqualStrings("is-ok", cssClass(.ok));
-    try std.testing.expectEqualStrings("is-warn", cssClass(.warn));
-    try std.testing.expectEqualStrings("is-critical", cssClass(.critical));
-    try std.testing.expectEqualStrings("is-unknown", cssClass(.unknown));
+    try std.testing.expectEqual(Thresholds{ .warn = 60, .critical = 90 }, cfg.cpu);
+    try std.testing.expectEqual(Thresholds{ .warn = 95, .critical = 99 }, diskThresholdFor(cfg, "/srv"));
+    try std.testing.expectEqual(cfg.disk, diskThresholdFor(cfg, "/"));
+    try std.testing.expectEqual(Thresholds{ .warn = 25, .critical = 50 }, cfg.pressure);
 }

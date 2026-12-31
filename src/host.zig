@@ -21,8 +21,8 @@ pub fn uptime(io: Io) !u64 {
     try requireLinux();
     var buf: [128]u8 = undefined;
     const text = try readSmall(io, "/proc/uptime", &buf);
-    const space = std.mem.indexOfScalar(u8, text, ' ') orelse text.len;
-    const dot = std.mem.indexOfScalar(u8, text[0..space], '.') orelse space;
+    const space = std.mem.findScalar(u8, text, ' ') orelse text.len;
+    const dot = std.mem.findScalar(u8, text[0..space], '.') orelse space;
     return std.fmt.parseInt(u64, text[0..dot], 10) catch 0;
 }
 
@@ -30,7 +30,7 @@ pub fn loadAverage(io: Io) !f64 {
     try requireLinux();
     var buf: [128]u8 = undefined;
     const text = try readSmall(io, "/proc/loadavg", &buf);
-    const space = std.mem.indexOfScalar(u8, text, ' ') orelse return error.BadLoadAvg;
+    const space = std.mem.findScalar(u8, text, ' ') orelse return error.BadLoadAvg;
     return std.fmt.parseFloat(f64, text[0..space]);
 }
 
@@ -57,7 +57,7 @@ pub fn temperature(io: Io) !i64 {
     var i: usize = 0;
     while (i < 32) : (i += 1) {
         var path_buf: [80]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "/sys/class/thermal/thermal_zone{d}/temp", .{i}) catch unreachable;
+        const path = std.mem.print(&path_buf, "/sys/class/thermal/thermal_zone{d}/temp", .{i}) catch unreachable;
         var value_buf: [64]u8 = undefined;
         const text = readSmall(io, path, &value_buf) catch continue;
         const value = parseTemperature(text) orelse continue;
@@ -70,7 +70,7 @@ pub fn temperature(io: Io) !i64 {
 pub fn pressure(io: Io, resource: []const u8) !u64 {
     try requireLinux();
     var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "/proc/pressure/{s}", .{resource}) catch return error.NameTooLong;
+    const path = std.mem.print(&path_buf, "/proc/pressure/{s}", .{resource}) catch return error.NameTooLong;
     var buf: [256]u8 = undefined;
     const text = try readSmall(io, path, &buf);
     return parsePressure(text) orelse error.PressureUnavailable;
@@ -96,7 +96,7 @@ pub fn network(io: Io, interface: []const u8) !Network {
 pub fn linkSpeed(io: Io, interface: []const u8) !u64 {
     try requireLinux();
     var path_buf: [std.posix.PATH_MAX]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "/sys/class/net/{s}/speed", .{interface}) catch return error.NameTooLong;
+    const path = std.mem.print(&path_buf, "/sys/class/net/{s}/speed", .{interface}) catch return error.NameTooLong;
     var buf: [64]u8 = undefined;
     const text = try readSmall(io, path, &buf);
     return parseLinkSpeed(text) orelse error.NetworkUnavailable;
@@ -158,7 +158,7 @@ pub fn diskTemperature(io: Io, path: []const u8) !DiskTemperature {
     var hw: usize = 0;
     while (hw < 8) : (hw += 1) {
         var temp_path_buf: [160]u8 = undefined;
-        const temp_path = std.fmt.bufPrint(
+        const temp_path = std.mem.print(
             &temp_path_buf,
             "/sys/dev/block/{d}:{d}/../device/hwmon{d}/temp1_input",
             .{ stx.dev_major, stx.dev_minor, hw },
@@ -184,11 +184,11 @@ pub fn parseTemperature(text: []const u8) ?i64 {
 
 pub fn parsePressure(text: []const u8) ?u64 {
     const marker = "some avg10=";
-    const idx = std.mem.indexOf(u8, text, marker) orelse return null;
+    const idx = std.mem.find(u8, text, marker) orelse return null;
     const rest = text[idx + marker.len ..];
-    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    const dot = std.mem.findScalar(u8, rest, '.') orelse return null;
     const whole = std.fmt.parseInt(u64, rest[0..dot], 10) catch return null;
-    if (dot + 1 >= rest.len or !std.ascii.isDigit(rest[dot + 1])) return null;
+    if (whole > 100 or dot + 1 >= rest.len or !std.ascii.isDigit(rest[dot + 1])) return null;
     return whole * 10 + (rest[dot + 1] - '0');
 }
 
@@ -202,10 +202,12 @@ pub fn parseCpuTimes(text: []const u8) ?CpuTimes {
     var idle: u64 = 0;
     var index: usize = 0;
     while (fields.next()) |field| : (index += 1) {
+        if (index == 8) break;
         const value = std.fmt.parseInt(u64, field, 10) catch return null;
-        total += value;
+        total = std.math.add(u64, total, value) catch return null;
         if (index == 3 or index == 4) idle += value;
     }
+    if (index < 4) return null;
     return .{ .total = total, .idle = idle };
 }
 
@@ -225,7 +227,7 @@ pub fn parseDefaultInterface(text: []const u8) ?[]const u8 {
 pub fn parseNetwork(text: []const u8, interface: []const u8) ?Network {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t");
         if (!std.mem.eql(u8, name, interface)) continue;
 
@@ -313,16 +315,17 @@ test "parsePressure reads the some avg10 stall percent as deci-percent" {
     try std.testing.expectEqual(@as(?u64, null), parsePressure("some avg10=x"));
 }
 
-test "parseCpuTimes totals jiffies and counts idle plus iowait" {
+test "CPU totals include iowait as idle and count guest time only once" {
     const text =
-        \\cpu  100 0 200 1000 50 0 0 0 0 0
+        \\cpu  100 10 200 1000 50 1 2 3 12 4
         \\cpu0 50 0 100 500 25 0 0 0 0 0
         \\intr 12345
     ;
     const times = parseCpuTimes(text).?;
-    try std.testing.expectEqual(@as(u64, 1350), times.total);
+    try std.testing.expectEqual(@as(u64, 1366), times.total);
     try std.testing.expectEqual(@as(u64, 1050), times.idle);
-    try std.testing.expectEqual(@as(?CpuTimes, null), parseCpuTimes("intr 0\n"));
+    try std.testing.expectEqual(null, parseCpuTimes("cpu 1 2 3"));
+    try std.testing.expectEqual(null, parseCpuTimes("intr 0\n"));
 }
 
 test "parseDefaultInterface selects the default route" {
